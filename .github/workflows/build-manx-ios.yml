@@ -1,0 +1,90 @@
+name: Manx TT private iPhoneOS build
+on:
+  workflow_dispatch:
+    inputs:
+      input_asset_id:
+        description: Asset ID of the approved private input ZIP
+        required: true
+        type: string
+      input_sha256:
+        description: SHA-256 of the approved private input ZIP
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: manx-private-ipa
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Prepare pinned public source
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(uname -m)" = arm64
+          work="$RUNNER_TEMP/manx-private"
+          mkdir "$work"
+          cd "$work"
+          git clone -q "https://github.com/$GITHUB_REPOSITORY.git" config
+          git -C config checkout -q --detach "$GITHUB_SHA"
+          git clone -q --filter=blob:none https://github.com/sp00nznet/model2recomp.git source
+          git -C source checkout -q --detach 25515ef77dacfcfe728d0b5391c5d63717538e28
+          git -C source apply --check ../config/revd.patch
+          git -C source apply ../config/revd.patch
+          git clone -q --filter=blob:none https://github.com/trzy/Supermodel.git sound
+          git -C sound checkout -q --detach a1e8fba21f6c28829a10e1bf734c315a7f9bc968
+      - name: Read approved private input
+        env:
+          GH_TOKEN: ${{ secrets.MANX_INPUT_READ_TOKEN }}
+          INPUT_ID: ${{ inputs.input_asset_id }}
+          INPUT_SHA: ${{ inputs.input_sha256 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/manx-private"
+          repo=ajellia81-cmd/manx-tt-ios-private
+          [[ "$INPUT_ID" =~ ^[0-9]+$ && "$INPUT_SHA" =~ ^[0-9a-fA-F]{64}$ ]]
+          test -n "$GH_TOKEN"
+          test "$(gh api "repos/$repo" --jq .visibility 2>private.log)" = private
+          size=$(gh api "repos/$repo/releases/assets/$INPUT_ID" --jq .size 2>private.log)
+          [[ "$size" =~ ^[0-9]+$ && "$size" -le 100000000 ]]
+          gh api -H 'Accept: application/octet-stream' "repos/$repo/releases/assets/$INPUT_ID" >input.zip 2>private.log
+          test "$(shasum -a 256 input.zip | cut -d' ' -f1)" = "$(printf '%s' "$INPUT_SHA" | tr '[:upper:]' '[:lower:]')"
+      - name: Build the unsigned IPA
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/manx-private"
+          python3 config/stage_inputs.py input.zip roms >private.log 2>&1 || { echo 'Input format check failed'; exit 1; }
+          cd source
+          (
+            python3 tools/i960_lifter.py ../roms/program.bin ../recomp game --hints ports/manx_ios/revd_i960_entries.txt
+            ports/manx_ios/audio/build_local_scsp.sh ../sound ../arm64-scsp iphoneos
+            export MANX_DISPLAY_NAME
+            MANX_DISPLAY_NAME=$(cat ../roms/display-name.txt)
+            ports/manx_ios/native/build_iphoneos.sh "$PWD/../recomp" "$PWD/../arm64-scsp/libmanx-scsp.a" "$PWD/../roms" "$PWD/../output" "$MANX_DISPLAY_NAME" "$PWD/../roms/AppIcon.png"
+          ) >../private.log 2>&1 || { echo 'iPhoneOS build failed'; exit 1; }
+      - name: Deliver and verify the private IPA
+        env:
+          GH_TOKEN: ${{ secrets.MANX_IPA_WRITE_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/manx-private"
+          repo=ajellia81-cmd/manx-tt-ios-private-delivery
+          test -n "$GH_TOKEN"
+          test "$(gh api "repos/$repo" --jq .visibility 2>private.log)" = private
+          tag="manx-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          ipa=ManxTT-RevD-Twin-unsigned.ipa
+          gh release create "$tag" "output/$ipa" --repo "$repo" --draft --title 'Manx TT Rev D Twin unsigned IPA' --notes 'Private personal build' >private.log 2>&1
+          gh release download "$tag" --repo "$repo" --pattern "$ipa" --output verified.ipa >private.log 2>&1
+          cmp -s "output/$ipa" verified.ipa
+      - name: Clean up the private files
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/manx-private"
