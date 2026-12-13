@@ -1209,7 +1209,7 @@ index 0000000..dadc3e0
 +uint32_t SDL_GetTicks(void);
 diff --git a/ports/manx_ios/native/build_iphoneos.sh b/ports/manx_ios/native/build_iphoneos.sh
 new file mode 100755
-index 0000000..5174138
+index 0000000..90e9d30
 --- /dev/null
 +++ b/ports/manx_ios/native/build_iphoneos.sh
 @@ -0,0 +1,92 @@
@@ -1251,7 +1251,7 @@ index 0000000..5174138
 +# ARC applies only to Objective-C translation units.
 +iphone_clang -O2 -fobjc-arc -I"$root/include" -I"$here/../audio" -c "$here/NativeMain.m" -o "$output/NativeMain.o"
 +iphone_clang -O2 -fobjc-arc -I"$root/include" -I"$here/../audio" -c "$here/../audio/ManxAudioOutput.m" -o "$output/ManxAudioOutput.o"
-+iphone_clang -std=gnu17 -O2 -DMANX_NATIVE_HOST -DMANX_LOCAL_SCSP     -I"$root/include" -I"$root/ports/manx_ios" -I"$here" -I"$here/../audio"     "$output/NativeMain.o" "$here/NativePlatform.c"     "$output/ManxAudioOutput.o" "$here/../audio/PcmQueue.c" "$output/corpus.o"     "$root/src/model2recomp.c" "$root/src/i960.c" "$root/src/bus.c" "$root/src/func_table.c"     "$root/src/video.c" "$root/src/geometry.c" "$root/src/copro.c" "$root/src/sound.c"     "$root/src/io.c" "$root/src/timer.c" "$root/src/eeprom.c"     "$generated"/game_code_*.c "$generated/game_register.c" "$scsp"     -framework Foundation -framework UIKit -framework Metal -framework MetalKit     -framework CoreMotion -framework GameController -framework AudioToolbox     -framework AVFoundation -lc++ -o "$app/ManxTT"
++iphone_clang -std=gnu17 -O2 -DMANX_NATIVE_HOST -DMANX_LOCAL_SCSP     -I"$root/include" -I"$root/ports/manx_ios" -I"$here" -I"$here/../audio"     "$output/NativeMain.o" "$here/NativePlatform.c"     "$output/ManxAudioOutput.o" "$here/../audio/PcmQueue.c" "$output/corpus.o"     "$root/src/model2recomp.c" "$root/src/i960.c" "$root/src/bus.c" "$root/src/func_table.c"     "$root/src/video.c" "$root/src/geometry.c" "$root/src/copro.c" "$root/src/sound.c"     "$root/src/io.c" "$root/src/timer.c" "$root/src/eeprom.c"     "$generated"/game_code_*.c "$generated/game_register.c" "$scsp"     -framework Foundation -framework UIKit -framework CoreGraphics -framework Metal -framework MetalKit     -framework CoreMotion -framework GameController -framework AudioToolbox     -framework AVFoundation -lc++ -o "$app/ManxTT"
 +
 +fi
 +
