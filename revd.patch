@@ -756,7 +756,7 @@ index 0000000..db750a8
 +void game_register_all(void);
 diff --git a/ports/manx_ios/native/NativeMain.m b/ports/manx_ios/native/NativeMain.m
 new file mode 100644
-index 0000000..4683e3a
+index 0000000..eb3ceb6
 --- /dev/null
 +++ b/ports/manx_ios/native/NativeMain.m
 @@ -0,0 +1,205 @@
@@ -841,7 +841,7 @@ index 0000000..4683e3a
 +    [center addObserver:self selector:@selector(appWillResignActive:) name:UIApplicationWillResignActiveNotification object:nil];
 +    if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive)
 +        [self resume];
-+    NSURL *inside = [NSBundle.mainBundle URLForResource:@"manxtt" withExtension:nil];
++    NSURL *inside = [NSBundle.mainBundle URLForResource:@"runtime-data" withExtension:nil];
 +    NSURL *documents = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
 +    NSURL *data = inside ?: [documents URLByAppendingPathComponent:@"manxtt" isDirectory:YES];
 +    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -1209,7 +1209,7 @@ index 0000000..dadc3e0
 +uint32_t SDL_GetTicks(void);
 diff --git a/ports/manx_ios/native/build_iphoneos.sh b/ports/manx_ios/native/build_iphoneos.sh
 new file mode 100755
-index 0000000..f311bd9
+index 0000000..e101a78
 --- /dev/null
 +++ b/ports/manx_ios/native/build_iphoneos.sh
 @@ -0,0 +1,117 @@
@@ -1245,7 +1245,7 @@ index 0000000..f311bd9
 +umask 077
 +app="$output/Payload/ManxTT.app"
 +if test "$phase" = all || test "$phase" = clang-link; then
-+mkdir -p "$app/manxtt"
++mkdir -p "$app/runtime-data"
 +iphone_clang -std=c17 -O1 -I"$root/include" -I"$root/ports/manx_ios"     -Dmain=manx_corpus_main -c "$root/examples/corpus/main.c" -o "$output/corpus.o"
 +
 +# ARC applies only to Objective-C translation units.
@@ -1319,7 +1319,7 @@ index 0000000..f311bd9
 +PY
 +cp "$icon" "$app/AppIcon.png"
 +for input in program.bin data.bin polygons.bin textures.bin copro_tables.bin copro_data.bin     sound_program.bin sound_samples.bin twin.eeprom; do
-+    cp "$roms/$input" "$app/manxtt/$input"
++    cp "$roms/$input" "$app/runtime-data/$input"
 +done
 +cp "$root/LICENSE" "$app/Model2Recomp-LICENSE.txt"
 +cp "$root/NOTICE" "$app/Model2Recomp-NOTICE.txt"
