@@ -81,6 +81,7 @@ jobs:
           cd "$RUNNER_TEMP/manx-private/source"
           bash ../config/ci_step.sh SCSP ports/manx_ios/audio/build_local_scsp.sh ../sound ../arm64-scsp iphoneos
       - name: Clang-link
+        id: manx_clang
         run: |
           set -eu
           cd "$RUNNER_TEMP/manx-private"
@@ -179,8 +180,53 @@ jobs:
           else
             printf 'Clang-link exit=0\n'
           fi
+          if test "$rc" -ne 0 && test "$phase" = FinalLink; then
+            python3 - "$diag/clang.log" "$PWD/ManxTT-link-diagnostic.txt" <<'REPORT'
+          from pathlib import Path
+          import re
+          import sys
+
+          # Keep only short driver/linker error headers; never copy contextual
+          # lines, quoted guest symbols, command lines, or diagnostic excerpts.
+          retained = []
+          for line in Path(sys.argv[1]).read_text(errors="replace").splitlines():
+              line = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", line)
+              if not re.match(r"^(?:(?:ld|ld64|ld-classic): |clang(?:\+\+)?: (?:fatal )?error: )", line):
+                  continue
+              if not re.search(r"error|failed|fatal|assert|not |cannot|invalid|unsupported|unknown|malformed|missing|duplicate|too (?:large|many)", line, re.I):
+                  continue
+              # Remove paths, hexadecimal addresses, and generated-function
+              # identifiers, including cases in which they appear inline.
+              line = re.sub(r"(?:[A-Za-z]:)?/(?:[^\s\"'<>:,]+/?)+", "<path>", line)
+              line = re.sub(r"\b0x[0-9A-Fa-f]+\b", "<address>", line)
+              line = re.sub(r"\b(?:_?game_(?:func|code|sub|loc|entry)_)[A-Za-z0-9_]+\b", "<generated-symbol>", line)
+              line = re.sub(r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b", "<credential>", line)
+              if len(line) <= 420 and line not in retained:
+                  retained.append(line)
+              if len(retained) == 12:
+                  break
+          if retained:
+              Path(sys.argv[2]).write_text("Manx TT iPhoneOS final link: filtered error headers only\n" + "\n".join(retained) + "\n")
+          REPORT
+          fi
           rm -rf -- "$diag"
           exit "$rc"
+      - name: Preserve filtered link diagnostics privately
+        if: failure() && steps.manx_clang.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ secrets.MANX_IPA_WRITE_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/manx-private"
+          report=ManxTT-link-diagnostic.txt
+          test -s "$report" || exit 0
+          test "$(wc -c < "$report")" -le 5500
+          repo=ajellia81-cmd/manx-tt-ios-private-delivery
+          test -n "$GH_TOKEN"
+          test "$(gh api "repos/$repo" --jq .visibility 2>private.log)" = private
+          tag="manx-link-diagnostic-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          gh release create "$tag" "$report" --repo "$repo" --draft --title 'Manx TT filtered final-link diagnostic' --notes 'No game files or raw logs' >private.log 2>&1
       - name: Metal
         run: |
           set -eu
