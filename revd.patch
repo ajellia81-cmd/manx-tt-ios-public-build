@@ -592,13 +592,13 @@ index 0000000..9b2f383
 +integration still requires an authorized iPhoneOS link and device check.
 diff --git a/ports/manx_ios/audio/build_local_scsp.sh b/ports/manx_ios/audio/build_local_scsp.sh
 new file mode 100755
-index 0000000..357ba8c
+index 0000000..685e8a2
 --- /dev/null
 +++ b/ports/manx_ios/audio/build_local_scsp.sh
 @@ -0,0 +1,62 @@
 +#!/bin/sh
 +set -eu
-+source_root=$(realpath "${1:?Pinned Supermodel checkout}")
++source_root=$(CDPATH= cd -- "${1:?Pinned Supermodel checkout}" && pwd -P)
 +output=${2:?Fresh local output directory}
 +case "$output" in /*) ;; *) output="$PWD/$output";; esac
 +mode=${3:-local}
@@ -1209,10 +1209,10 @@ index 0000000..dadc3e0
 +uint32_t SDL_GetTicks(void);
 diff --git a/ports/manx_ios/native/build_iphoneos.sh b/ports/manx_ios/native/build_iphoneos.sh
 new file mode 100755
-index 0000000..c99cb2b
+index 0000000..5174138
 --- /dev/null
 +++ b/ports/manx_ios/native/build_iphoneos.sh
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,92 @@
 +#!/bin/sh
 +set -eu
 +# Run inside a private directory on a previously authorized macOS host.
@@ -1225,6 +1225,8 @@ index 0000000..c99cb2b
 +output=${4:?Absolute fresh packaging directory}
 +display_name=${5:?Approved display name}
 +icon=${6:?Approved 1024px icon PNG}
++phase=${7:-all}
++case "$phase" in all|clang-link|metal|package) ;; *) exit 64;; esac
 +for path in "$generated" "$scsp" "$roms" "$output" "$icon"; do
 +    case "$path" in /*) ;; *) exit 64;; esac
 +done
@@ -1233,20 +1235,47 @@ index 0000000..c99cb2b
 +done
 +test -f "$scsp"
 +test -s "$icon"
++if test "$phase" = all || test "$phase" = clang-link; then
 +test ! -e "$output"
 +sdk=$(xcrun --sdk iphoneos --show-sdk-path)
 +iphone_clang() {
 +    xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -isysroot "$sdk" "$@"
 +}
++fi
 +umask 077
 +app="$output/Payload/ManxTT.app"
++if test "$phase" = all || test "$phase" = clang-link; then
 +mkdir -p "$app/manxtt"
 +iphone_clang -std=c17 -O1 -I"$root/include" -I"$root/ports/manx_ios"     -Dmain=manx_corpus_main -c "$root/examples/corpus/main.c" -o "$output/corpus.o"
 +
-+iphone_clang -O2 -fobjc-arc -DMANX_NATIVE_HOST -DMANX_LOCAL_SCSP     -I"$root/include" -I"$root/ports/manx_ios" -I"$here" -I"$here/../audio"     "$here/NativeMain.m" "$here/NativePlatform.c"     "$here/../audio/ManxAudioOutput.m" "$here/../audio/PcmQueue.c" "$output/corpus.o"     "$root/src/model2recomp.c" "$root/src/i960.c" "$root/src/bus.c" "$root/src/func_table.c"     "$root/src/video.c" "$root/src/geometry.c" "$root/src/copro.c" "$root/src/sound.c"     "$root/src/io.c" "$root/src/timer.c" "$root/src/eeprom.c"     "$generated"/game_code_*.c "$generated/game_register.c" "$scsp"     -framework Foundation -framework UIKit -framework Metal -framework MetalKit     -framework CoreMotion -framework GameController -framework AudioToolbox     -framework AVFoundation -lc++ -o "$app/ManxTT"
++# ARC applies only to Objective-C translation units.
++iphone_clang -O2 -fobjc-arc -I"$root/include" -I"$here/../audio" -c "$here/NativeMain.m" -o "$output/NativeMain.o"
++iphone_clang -O2 -fobjc-arc -I"$root/include" -I"$here/../audio" -c "$here/../audio/ManxAudioOutput.m" -o "$output/ManxAudioOutput.o"
++iphone_clang -std=gnu17 -O2 -DMANX_NATIVE_HOST -DMANX_LOCAL_SCSP     -I"$root/include" -I"$root/ports/manx_ios" -I"$here" -I"$here/../audio"     "$output/NativeMain.o" "$here/NativePlatform.c"     "$output/ManxAudioOutput.o" "$here/../audio/PcmQueue.c" "$output/corpus.o"     "$root/src/model2recomp.c" "$root/src/i960.c" "$root/src/bus.c" "$root/src/func_table.c"     "$root/src/video.c" "$root/src/geometry.c" "$root/src/copro.c" "$root/src/sound.c"     "$root/src/io.c" "$root/src/timer.c" "$root/src/eeprom.c"     "$generated"/game_code_*.c "$generated/game_register.c" "$scsp"     -framework Foundation -framework UIKit -framework Metal -framework MetalKit     -framework CoreMotion -framework GameController -framework AudioToolbox     -framework AVFoundation -lc++ -o "$app/ManxTT"
 +
-+xcrun --sdk iphoneos metal -c "$here/NativeShaders.metal" -o "$output/NativeShaders.air"
++fi
++
++if test "$phase" = all || test "$phase" = metal; then
++test -s "$app/ManxTT"
++metal_log="$output/metal-check.log"
++if xcrun --sdk iphoneos metal -c "$here/NativeShaders.metal" -o "$output/NativeShaders.air" >"$metal_log" 2>&1; then
++    rm -f "$metal_log"
++else
++    status=$?
++    if LC_ALL=C grep -qi 'missing Metal Toolchain' "$metal_log"; then
++        xcodebuild -downloadComponent MetalToolchain
++        xcrun --sdk iphoneos metal -c "$here/NativeShaders.metal" -o "$output/NativeShaders.air"
++        rm -f "$metal_log"
++    else
++        rm -f "$metal_log"
++        exit "$status"
++    fi
++fi
 +xcrun --sdk iphoneos metallib "$output/NativeShaders.air" -o "$app/default.metallib"
++fi
++
++if test "$phase" = all || test "$phase" = package; then
++test -s "$app/default.metallib"
 +python3 - "$app/Info.plist" "$display_name" <<'PY'
 +import plistlib
 +import sys
@@ -1271,10 +1300,48 @@ index 0000000..c99cb2b
 +cp "$root/NOTICE" "$app/Model2Recomp-NOTICE.txt"
 +cp "$root/LICENSES/BSD-3-Clause.txt" "$app/BSD-3-Clause.txt"
 +cp "$(dirname -- "$scsp")/Supermodel-LICENSE.txt" "$app/Supermodel-LICENSE.txt"
-+xcrun vtool -show-build "$app/ManxTT" | grep -q 'platform IOS'
++python3 "$here/verify_iphoneos.py" "$app/ManxTT"
 +xcrun lipo -verify_arch arm64 "$app/ManxTT"
 +(cd "$output" && zip -q -r ManxTT-RevD-Twin-unsigned.ipa Payload)
 +unzip -tq "$output/ManxTT-RevD-Twin-unsigned.ipa"
++fi
+diff --git a/ports/manx_ios/native/verify_iphoneos.py b/ports/manx_ios/native/verify_iphoneos.py
+new file mode 100644
+index 0000000..677bcec
+--- /dev/null
++++ b/ports/manx_ios/native/verify_iphoneos.py
+@@ -0,0 +1,31 @@
++"""Require a thin arm64 iOS executable, independently of vtool formatting."""
++import struct
++import sys
++from pathlib import Path
++
++
++def verify(data):
++    if len(data) < 32:
++        raise ValueError("Truncated Mach-O")
++    magic, cpu, _, kind, count, length, _, _ = struct.unpack_from("<8I", data)
++    if (magic, cpu, kind) != (0xFEEDFACF, 0x0100000C, 2) or length > len(data) - 32:
++        raise ValueError("Expected thin arm64 executable")
++    offset, end = 32, 32 + length
++    platforms = []
++    for _ in range(count):
++        if offset + 8 > end:
++            raise ValueError("Truncated load command")
++        command, size = struct.unpack_from("<II", data, offset)
++        if size < 8 or size % 8 or offset + size > end:
++            raise ValueError("Invalid load command length")
++        if command == 0x32:
++            if size < 24:
++                raise ValueError("Truncated build version")
++            platforms.append(struct.unpack_from("<I", data, offset + 8)[0])
++        offset += size
++    if offset != end or platforms != [2]:
++        raise ValueError("Expected device iOS platform")
++
++
++if __name__ == "__main__":
++    verify(Path(sys.argv[1]).read_bytes())
 diff --git a/ports/manx_ios/revd_i960_entries.txt b/ports/manx_ios/revd_i960_entries.txt
 new file mode 100644
 index 0000000..2851b7b
