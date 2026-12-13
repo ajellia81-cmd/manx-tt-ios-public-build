@@ -10,8 +10,7 @@ on:
         description: SHA-256 of the approved private input ZIP
         required: true
         type: string
-permissions:
-  contents: read
+permissions: {}
 concurrency:
   group: manx-private-ipa
   cancel-in-progress: false
@@ -39,6 +38,16 @@ jobs:
           git -C source apply ../config/revd.patch
           git clone -q --filter=blob:none https://github.com/trzy/Supermodel.git sound
           git -C sound checkout -q --detach a1e8fba21f6c28829a10e1bf734c315a7f9bc968
+      - name: Check private delivery access before compiling
+        env:
+          GH_TOKEN: ${{ secrets.MANX_IPA_WRITE_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/manx-private"
+          repo=ajellia81-cmd/manx-tt-ios-private-delivery
+          test -n "$GH_TOKEN"
+          test "$(gh api "repos/$repo" --jq .visibility 2>private.log)" = private
+          test "$(gh api "repos/$repo" --jq .permissions.push 2>private.log)" = true
       - name: Read approved private input
         env:
           GH_TOKEN: ${{ secrets.MANX_INPUT_READ_TOKEN }}
