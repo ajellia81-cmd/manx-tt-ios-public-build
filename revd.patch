@@ -1300,8 +1300,8 @@ index 0000000..e101a78
 +fi
 +
 +if test "$phase" = all || test "$phase" = package; then
-+test -s "$app/default.metallib"
-+python3 - "$app/Info.plist" "$display_name" <<'PY'
++test -s "$app/default.metallib" || exit 81
++python3 - "$app/Info.plist" "$display_name" <<'PY' || exit 82
 +import plistlib
 +import sys
 +
@@ -1317,18 +1317,18 @@ index 0000000..e101a78
 +        CFBundleIcons={"CFBundlePrimaryIcon": {"CFBundleIconFiles": ["AppIcon"]}}
 +    ), info)
 +PY
-+cp "$icon" "$app/AppIcon.png"
++cp "$icon" "$app/AppIcon.png" || exit 83
 +for input in program.bin data.bin polygons.bin textures.bin copro_tables.bin copro_data.bin     sound_program.bin sound_samples.bin twin.eeprom; do
-+    cp "$roms/$input" "$app/runtime-data/$input"
++    cp "$roms/$input" "$app/runtime-data/$input" || exit 84
 +done
-+cp "$root/LICENSE" "$app/Model2Recomp-LICENSE.txt"
-+cp "$root/NOTICE" "$app/Model2Recomp-NOTICE.txt"
-+cp "$root/LICENSES/BSD-3-Clause.txt" "$app/BSD-3-Clause.txt"
-+cp "$(dirname -- "$scsp")/Supermodel-LICENSE.txt" "$app/Supermodel-LICENSE.txt"
-+python3 "$here/verify_iphoneos.py" "$app/ManxTT"
-+xcrun lipo -verify_arch arm64 "$app/ManxTT"
-+(cd "$output" && zip -q -r ManxTT-RevD-Twin-unsigned.ipa Payload)
-+unzip -tq "$output/ManxTT-RevD-Twin-unsigned.ipa"
++cp "$root/LICENSE" "$app/Model2Recomp-LICENSE.txt" || exit 85
++cp "$root/NOTICE" "$app/Model2Recomp-NOTICE.txt" || exit 86
++cp "$root/LICENSES/BSD-3-Clause.txt" "$app/BSD-3-Clause.txt" || exit 87
++cp "$(dirname -- "$scsp")/Supermodel-LICENSE.txt" "$app/Supermodel-LICENSE.txt" || exit 88
++python3 "$here/verify_iphoneos.py" "$app/ManxTT" || exit 89
++xcrun lipo "$app/ManxTT" -verify_arch arm64 || exit 90
++(cd "$output" && zip -q -r ManxTT-RevD-Twin-unsigned.ipa Payload) || exit 91
++unzip -tq "$output/ManxTT-RevD-Twin-unsigned.ipa" || exit 92
 +fi
 diff --git a/ports/manx_ios/native/verify_iphoneos.py b/ports/manx_ios/native/verify_iphoneos.py
 new file mode 100644
