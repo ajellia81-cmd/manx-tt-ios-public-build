@@ -65,20 +65,36 @@ jobs:
           [[ "$size" =~ ^[0-9]+$ && "$size" -le 100000000 ]]
           gh api -H 'Accept: application/octet-stream' "repos/$repo/releases/assets/$INPUT_ID" >input.zip 2>private.log
           test "$(shasum -a 256 input.zip | cut -d' ' -f1)" = "$(printf '%s' "$INPUT_SHA" | tr '[:upper:]' '[:lower:]')"
-      - name: Build the unsigned IPA
+      - name: Stage-inputs
         run: |
-          set -euo pipefail
-          umask 077
+          set -eu
           cd "$RUNNER_TEMP/manx-private"
-          python3 config/stage_inputs.py input.zip roms >private.log 2>&1 || { echo 'Input format check failed'; exit 1; }
-          cd source
-          (
-            python3 tools/i960_lifter.py ../roms/program.bin ../recomp game --hints ports/manx_ios/revd_i960_entries.txt
-            ports/manx_ios/audio/build_local_scsp.sh ../sound ../arm64-scsp iphoneos
-            export MANX_DISPLAY_NAME
-            MANX_DISPLAY_NAME=$(cat ../roms/display-name.txt)
-            ports/manx_ios/native/build_iphoneos.sh "$PWD/../recomp" "$PWD/../arm64-scsp/libmanx-scsp.a" "$PWD/../roms" "$PWD/../output" "$MANX_DISPLAY_NAME" "$PWD/../roms/AppIcon.png"
-          ) >../private.log 2>&1 || { echo 'iPhoneOS build failed'; exit 1; }
+          bash config/ci_step.sh Stage-inputs python3 config/stage_inputs.py input.zip roms
+      - name: i960
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP/manx-private/source"
+          bash ../config/ci_step.sh i960 python3 tools/i960_lifter.py ../roms/program.bin ../recomp game --hints ports/manx_ios/revd_i960_entries.txt
+      - name: SCSP
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP/manx-private/source"
+          bash ../config/ci_step.sh SCSP ports/manx_ios/audio/build_local_scsp.sh ../sound ../arm64-scsp iphoneos
+      - name: Clang-link
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP/manx-private"
+          bash config/ci_step.sh Clang-link bash config/ci_native.sh clang-link
+      - name: Metal
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP/manx-private"
+          bash config/ci_step.sh Metal bash config/ci_native.sh metal
+      - name: Package-check
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP/manx-private"
+          bash config/ci_step.sh Package-check bash config/ci_native.sh package
       - name: Deliver and verify the private IPA
         env:
           GH_TOKEN: ${{ secrets.MANX_IPA_WRITE_TOKEN }}
