@@ -84,7 +84,53 @@ jobs:
         run: |
           set -eu
           cd "$RUNNER_TEMP/manx-private"
-          bash config/ci_step.sh Clang-link bash config/ci_native.sh clang-link
+          umask 077
+          diag="$PWD/clang-private"
+          mkdir -m 700 "$diag"
+          export MANX_DIAG_DIR="$diag"
+          cat >"$diag/xcrun" <<'SHIM'
+          #!/bin/bash
+          set -eu
+          phase=SDK-discovery
+          if [[ "${3:-}" == clang ]]; then
+            phase=C-and-final-link
+            for arg in "$@"; do
+              case "$arg" in
+                */examples/corpus/main.c) phase=Corpus-C ;;
+                */NativeMain.m) phase=UIKit-Objective-C ;;
+                */ManxAudioOutput.m) phase=Audio-Objective-C ;;
+              esac
+            done
+          fi
+          printf '%s\n' "$phase" >"$MANX_DIAG_DIR/phase"
+          exec /usr/bin/xcrun "$@"
+          SHIM
+          chmod 700 "$diag/xcrun"
+          rc=0
+          PATH="$diag:$PATH" bash config/ci_native.sh clang-link >"$diag/clang.log" 2>&1 || rc=$?
+          if test "$rc" -ne 0; then
+            phase=Setup
+            if test -s "$diag/phase"; then phase=$(<"$diag/phase"); fi
+            case "$phase" in
+              Setup|SDK-discovery|Corpus-C|UIKit-Objective-C|Audio-Objective-C|C-and-final-link) ;;
+              *) phase=Unknown ;;
+            esac
+            kind=other
+            log="$diag/clang.log"
+            if LC_ALL=C grep -Eiq 'undefined symbols|undefined reference' "$log"; then kind=undefined-symbol;
+            elif LC_ALL=C grep -Eiq 'duplicate symbol|multiple definition' "$log"; then kind=duplicate-symbol;
+            elif LC_ALL=C grep -Eiq 'file not found|no such file|library not found|framework not found' "$log"; then kind=missing-file;
+            elif LC_ALL=C grep -Eiq 'undeclared|implicit declaration|call to undeclared function' "$log"; then kind=undeclared;
+            elif LC_ALL=C grep -Eiq 'incompatible|cannot initialize|cannot convert' "$log"; then kind=type-mismatch;
+            elif LC_ALL=C grep -Eiq 'not available|is unavailable' "$log"; then kind=unavailable;
+            elif LC_ALL=C grep -Eiq 'error:' "$log"; then kind=compiler-error;
+            fi
+            printf 'Clang-link substage=%s category=%s exit=%d\n' "$phase" "$kind" "$rc"
+          else
+            printf 'Clang-link exit=0\n'
+          fi
+          rm -rf -- "$diag"
+          exit "$rc"
       - name: Metal
         run: |
           set -eu
