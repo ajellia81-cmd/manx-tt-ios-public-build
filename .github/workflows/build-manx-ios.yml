@@ -115,6 +115,8 @@ jobs:
               Setup|SDK-discovery|Corpus-C|UIKit-Objective-C|Audio-Objective-C|C-and-final-link) ;;
               *) phase=Unknown ;;
             esac
+            cstage=$(LC_ALL=C grep -E '^MANX_PUBLIC_STAGE_(PcmQueue|NativePlatform|model2recomp|i960|bus|func_table|video|geometry|copro|sound|io|timer|eeprom|Generated|FinalLink)$' "$diag/clang.log" | tail -n 1 || true)
+            if test -n "$cstage"; then phase=${cstage#MANX_PUBLIC_STAGE_}; fi
             kind=other
             log="$diag/clang.log"
             if LC_ALL=C grep -Eiq 'undefined symbols|undefined reference' "$log"; then kind=undefined-symbol;
@@ -123,9 +125,15 @@ jobs:
             elif LC_ALL=C grep -Eiq 'undeclared|implicit declaration|call to undeclared function' "$log"; then kind=undeclared;
             elif LC_ALL=C grep -Eiq 'incompatible|cannot initialize|cannot convert' "$log"; then kind=type-mismatch;
             elif LC_ALL=C grep -Eiq 'not available|is unavailable' "$log"; then kind=unavailable;
+            elif LC_ALL=C grep -Eiq 'argument list too long|too many arguments' "$log"; then kind=argument-limit;
+            elif LC_ALL=C grep -Eiq 'unsupported option|unknown argument|invalid argument' "$log"; then kind=unsupported-flag;
+            elif LC_ALL=C grep -Eiq 'invalid instruction|unknown mnemonic|invalid operand' "$log"; then kind=target-instruction;
             elif LC_ALL=C grep -Eiq 'error:' "$log"; then kind=compiler-error;
             fi
             printf 'Clang-link substage=%s category=%s exit=%d\n' "$phase" "$kind" "$rc"
+            LC_ALL=C grep -E '(/|^)(NativePlatform\.c|PcmQueue\.c|model2recomp\.c|i960\.c|bus\.c|func_table\.c|video\.c|geometry\.c|copro\.c|sound\.c|io\.c|timer\.c|eeprom\.c):[0-9]{1,6}:[0-9]{1,5}: (fatal )?error:' "$log" \
+              | sed -nE 's@^.*(/|^)(NativePlatform\.c|PcmQueue\.c|model2recomp\.c|i960\.c|bus\.c|func_table\.c|video\.c|geometry\.c|copro\.c|sound\.c|io\.c|timer\.c|eeprom\.c):([0-9]{1,6}):[0-9]{1,5}: (fatal )?error:.*$@Clang-link public-error-location=\2:\3@p' \
+              | head -n 4 || true
             if test "$kind" = undefined-symbol; then
               python3 - "$log" <<'FILTER'
           from pathlib import Path
