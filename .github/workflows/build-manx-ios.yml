@@ -126,6 +126,48 @@ jobs:
             elif LC_ALL=C grep -Eiq 'error:' "$log"; then kind=compiler-error;
             fi
             printf 'Clang-link substage=%s category=%s exit=%d\n' "$phase" "$kind" "$rc"
+            if test "$kind" = undefined-symbol; then
+              python3 - "$log" <<'FILTER'
+          from pathlib import Path
+          import re
+          import sys
+
+          def public_link_names():
+              paths = (Path("source/src"), Path("source/include"), Path("source/ports/manx_ios"),
+                       Path("source/examples/corpus"), Path("sound/Src/Sound"),
+                       Path("sound/Src/CPU/68K/Musashi"))
+              tokens = set()
+              for root in paths:
+                  for f in root.rglob("*"):
+                      if f.is_file() and not f.is_symlink() and f.suffix in {".c", ".h", ".m", ".cpp", ".hpp"}:
+                          tokens.update(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", f.read_text(errors="replace")))
+              base = {"_main", "___gxx_personality_v0", "___objc_personality_v0", "___stack_chk_fail",
+                      "___stack_chk_guard", "___isPlatformVersionAtLeast", "___cxa_pure_virtual",
+                      "___cxa_atexit", "___cxa_guard_acquire", "___cxa_guard_release", "_objc_msgSend",
+                      "_objc_retain", "_objc_release", "_objc_storeStrong", "_objc_autoreleaseReturnValue"}
+              for prefix in ("_OBJC_CLASS_$_", "_OBJC_METACLASS_$_", "_OBJC_PROTOCOL_$_"):
+                  base.update(prefix + t for t in tokens)
+              return base | {"_" + t for t in tokens}
+
+          names = public_link_names()
+          found = set()
+          in_undefined_block = False
+          for line in Path(sys.argv[1]).read_text(errors="replace").splitlines():
+              if re.match(r"^\s*(?:ld:\s*)?Undefined symbols?(?: for architecture [A-Za-z0-9_]+)?:\s*$", line, re.I):
+                  in_undefined_block = True
+                  continue
+              if not in_undefined_block:
+                  continue
+              if line.lstrip().startswith(("ld:", "clang:")):
+                  break
+              symbol = re.fullmatch(r'\s*"([A-Za-z_$][A-Za-z0-9_$]{0,127})", referenced from:\s*', line)
+              if symbol:
+                  found.add(symbol[1])
+          for name in sorted(found & names)[:24]:
+              print(f"Clang-link public-undefined-symbol={name}")
+          print(f"Clang-link undisclosed-symbol-count={len(found - names)}")
+          FILTER
+            fi
           else
             printf 'Clang-link exit=0\n'
           fi
