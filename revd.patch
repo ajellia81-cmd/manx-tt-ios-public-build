@@ -1,0 +1,2352 @@
+diff --git a/include/model2recomp/field_clock.h b/include/model2recomp/field_clock.h
+new file mode 100644
+index 0000000..ef16b48
+--- /dev/null
++++ b/include/model2recomp/field_clock.h
+@@ -0,0 +1,35 @@
++#pragma once
++#include <stdbool.h>
++#include <stdint.h>
++
++enum { MODEL2_FIELD_US = 17384, MODEL2_PCM_RATE = 44100, MODEL2_PCM_MAX = 767 };
++
++typedef struct {
++    uint32_t deadline_us;
++    uint32_t pcm_remainder;
++    bool started;
++} Model2FieldClock;
++
++/* The caller supplies the same monotonic microsecond clock on each call. */
++static inline bool model2_field_due(Model2FieldClock *clock, uint32_t now)
++{
++    if (!clock->started) {
++        clock->started = true;
++        clock->deadline_us = now + MODEL2_FIELD_US;
++        return true;
++    }
++    int32_t late = (int32_t)(now - clock->deadline_us);
++    if (late < 0)
++        return false;
++    if (late >= 4 * MODEL2_FIELD_US)
++        clock->deadline_us = now;
++    clock->deadline_us += MODEL2_FIELD_US;
++    return true;
++}
++
++static inline unsigned model2_field_pcm(Model2FieldClock *clock)
++{
++    const uint32_t numerator = clock->pcm_remainder + MODEL2_FIELD_US * MODEL2_PCM_RATE;
++    clock->pcm_remainder = numerator % 1000000;
++    return numerator / 1000000;
++}
+diff --git a/include/model2recomp/io.h b/include/model2recomp/io.h
+index b1967ab..7a054fa 100644
+--- a/include/model2recomp/io.h
++++ b/include/model2recomp/io.h
+@@ -19,6 +19,7 @@
+ 
+ #include <stdbool.h>
+ #include <stdint.h>
++#include <stddef.h>
+ 
+ #ifdef __cplusplus
+ extern "C" {
+@@ -80,11 +81,14 @@ void lamp_output_write(uint8_t data);
+  * on port B. Every CRX game reads its settings out of it before it will do
+  * anything else. */
+ void eeprom93c46_reset(void);
++bool eeprom93c46_import(const uint8_t *bytes, size_t size);
++bool eeprom93c46_export(uint8_t *bytes, size_t size);
+ void eeprom93c46_port_a(uint8_t data);
+ uint8_t eeprom93c46_port_b(uint8_t inputs);
+ bool eeprom93c46_ctrlmode(void);
+ 
+ void sega5649_reset(void);
++void sega5649_set_analog(unsigned channel, uint8_t value);
+ uint8_t sega5649_read(uint8_t offset);
+ void sega5649_write(uint8_t offset, uint8_t data);
+ 
+diff --git a/include/model2recomp/model2recomp.h b/include/model2recomp/model2recomp.h
+index 8fe87a3..13e19e3 100644
+--- a/include/model2recomp/model2recomp.h
++++ b/include/model2recomp/model2recomp.h
+@@ -68,6 +68,10 @@ bool model2recomp_load_rom(const char *rom_dir);
+  * end_frame: renders 3D scene + tilemaps, presents to screen, outputs audio.
+  */
+ bool model2recomp_begin_frame(void);
++typedef void (*model2_pcm_sink_t)(void *, const int16_t *, unsigned);
++/* Configure before starting the board worker, clear after joining it. */
++void model2recomp_set_pcm_sink(model2_pcm_sink_t sink, void *context);
++bool model2recomp_has_pcm_sink(void);
+ void model2recomp_end_frame(void);
+ 
+ /*
+diff --git a/include/model2recomp/sound.h b/include/model2recomp/sound.h
+index 50b0f5b..8c72f54 100644
+--- a/include/model2recomp/sound.h
++++ b/include/model2recomp/sound.h
+@@ -15,6 +15,7 @@
+ #define MODEL2RECOMP_SOUND_H
+ 
+ #include <stdint.h>
++#include <stdbool.h>
+ 
+ #ifdef __cplusplus
+ extern "C" {
+@@ -23,6 +24,7 @@ extern "C" {
+ /* Initialize sound subsystem */
+ void sound_init(void);
+ void sound_shutdown(void);
++bool sound_start_backend(void);
+ 
+ /* --- UART interface (i960 side) --- */
+ /* UART data/control at 0x01C80000-0x01C80003 */
+diff --git a/ports/manx_ios/audio/LocalScsp.cpp b/ports/manx_ios/audio/LocalScsp.cpp
+new file mode 100644
+index 0000000..e00578b
+--- /dev/null
++++ b/ports/manx_ios/audio/LocalScsp.cpp
+@@ -0,0 +1,185 @@
++/* Optional GPL-3.0-or-later Supermodel linkage for private local validation.
++ * The Model 2 bus and C boundary below are independent of the graphics runtime. */
++#include "SCSP.h"
++#include "m68k.h"
++#include "m68kconf.h"
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <cstring>
++
++namespace {
++constexpr unsigned ramSize = 0x80000, sampleSize = 0x800000, chunkSize = 768;
++alignas(uint16_t) std::array<uint8_t, ramSize * 2> ram;
++std::array<uint8_t, ramSize> program;
++std::array<uint8_t, sampleSize> sampleROM;
++std::array<float, chunkSize> left, right, rearLeft, rearRight;
++std::array<uint8_t, 32> rx;
++std::array<uint8_t, 256> tx;
++unsigned readIndex, pending, txIndex, txPending, midiTicks;
++bool ready;
++const Util::Config::Node configuration;
++
++void receive(void *, uint8_t byte)
++{
++    if (pending == rx.size())
++        return;
++    rx[(readIndex + pending++) % rx.size()] = byte;
++}
++
++int run68k(int cycles)
++{
++    /* MIDI serial frame = start, eight data bits, stop at 31.25 kbaud. */
++    midiTicks += 31250;
++    if (midiTicks >= 441000) {
++        midiTicks -= 441000;
++        if (txPending) {
++            SCSP_MidiIn(tx[txIndex]);
++            txIndex = (txIndex + 1) % tx.size();
++            --txPending;
++        }
++    }
++    return m68k_execute(cycles) - cycles;
++}
++
++void interrupt68k(int level)
++{
++    m68k_set_irq(level);
++}
++
++const uint8_t *readRegion(unsigned &address)
++{
++    if (address < ramSize)
++        return ram.data();
++    if (address >= 0x600000 && address < 0x680000) {
++        address -= 0x600000;
++        return program.data();
++    }
++    if (address >= 0x800000) {
++        address -= 0x800000;
++        return sampleROM.data();
++    }
++    return nullptr;
++}
++}
++
++extern "C" {
++unsigned int M68KRead8(unsigned int address)
++{
++    address &= 0xffffff;
++    if (address >= 0x100000 && address < 0x101000)
++        return SCSP_Master_r8(address - 0x100000);
++    const uint8_t *data = readRegion(address);
++    return data ? data[address ^ 1] : 0xff;
++}
++
++unsigned int M68KRead16(unsigned int address)
++{
++    address &= 0xfffffe;
++    if (address >= 0x100000 && address < 0x101000)
++        return SCSP_Master_r16(address - 0x100000);
++    return (M68KRead8(address) << 8) | M68KRead8(address + 1);
++}
++
++unsigned int M68KRead32(unsigned int address)
++{
++    return (M68KRead16(address) << 16) | M68KRead16(address + 2);
++}
++
++unsigned int M68KFetch8(unsigned int a) { return M68KRead8(a); }
++unsigned int M68KFetch16(unsigned int a) { return M68KRead16(a); }
++unsigned int M68KFetch32(unsigned int a) { return M68KRead32(a); }
++
++void M68KWrite8(unsigned int address, unsigned int data)
++{
++    address &= 0xffffff;
++    if (address < ramSize)
++        ram[address ^ 1] = data;
++    else if (address >= 0x100000 && address < 0x101000)
++        SCSP_Master_w8(address - 0x100000, data);
++}
++
++void M68KWrite16(unsigned int address, unsigned int data)
++{
++    address &= 0xfffffe;
++    if (address >= 0x100000 && address < 0x101000) {
++        SCSP_Master_w16(address - 0x100000, data);
++        return;
++    }
++    M68KWrite8(address, data >> 8);
++    M68KWrite8(address + 1, data);
++}
++
++void M68KWrite32(unsigned int address, unsigned int data)
++{
++    M68KWrite16(address, data >> 16);
++    M68KWrite16(address + 2, data);
++}
++
++int M68KIRQCallback(int) { return M68K_INT_ACK_AUTOVECTOR; }
++
++bool manx_scsp_start(const uint8_t *p, uint32_t psize, const uint8_t *s, uint32_t ssize)
++{
++    if (psize != program.size() || ssize != sampleROM.size())
++        return false;
++    std::memcpy(program.data(), p, psize);
++    std::memcpy(sampleROM.data(), s, ssize);
++    ram.fill(0);
++    std::memcpy(ram.data(), p, 16);
++    readIndex = pending = txIndex = txPending = midiTicks = 0;
++    m68k_init();
++    m68k_set_cpu_type(M68K_CPU_TYPE_68000);
++    m68k_set_int_ack_callback(M68KIRQCallback);
++    SCSP_SetCB(run68k, interrupt68k);
++    SCSP_SetBuffers(left.data(), right.data(), rearLeft.data(), rearRight.data(), chunkSize);
++    if (SCSP_Init(configuration, 1) != Result::OKAY)
++        return false;
++    SCSP_SetRAM(0, ram.data());
++    SCSP_SetMidiOutCallback(receive, nullptr);
++    m68k_pulse_reset();
++    ready = true;
++    return true;
++}
++
++void manx_scsp_stop(void)
++{
++    ready = false;
++    SCSP_Deinit();
++}
++
++bool manx_scsp_write(uint8_t value)
++{
++    if (txPending == tx.size())
++        return false;
++    tx[(txIndex + txPending++) % tx.size()] = value;
++    return true;
++}
++
++bool manx_scsp_rx_ready(void) { return pending != 0; }
++uint8_t manx_scsp_read(void)
++{
++    if (!pending)
++        return 0xff;
++    uint8_t value = rx[readIndex];
++    readIndex = (readIndex + 1) % rx.size();
++    --pending;
++    return value;
++}
++
++void manx_scsp_render(int16_t *out, unsigned frames)
++{
++    if (!ready) {
++        std::fill_n(out, frames * 2, 0);
++        return;
++    }
++    for (unsigned offset = 0; offset < frames;) {
++        unsigned count = std::min(chunkSize, frames - offset);
++        SCSP_Update(count);
++        for (unsigned i = 0; i < count; ++i) {
++            out[2 * (offset + i)] = static_cast<int16_t>(std::clamp(left[i], -32768.f, 32767.f));
++            out[2 * (offset + i) + 1] = static_cast<int16_t>(std::clamp(right[i], -32768.f, 32767.f));
++        }
++        offset += count;
++    }
++}
++}
+diff --git a/ports/manx_ios/audio/ManxAudioOutput.h b/ports/manx_ios/audio/ManxAudioOutput.h
+new file mode 100644
+index 0000000..ed1c8f8
+--- /dev/null
++++ b/ports/manx_ios/audio/ManxAudioOutput.h
+@@ -0,0 +1,8 @@
++#import <Foundation/Foundation.h>
++
++@interface ManxAudioOutput : NSObject
++/* Retain until the board worker has stopped and detach has returned.
++ * Call attach before board startup and detach after board shutdown. */
++- (void)attach;
++- (void)detach;
++@end
+diff --git a/ports/manx_ios/audio/ManxAudioOutput.m b/ports/manx_ios/audio/ManxAudioOutput.m
+new file mode 100644
+index 0000000..59e8640
+--- /dev/null
++++ b/ports/manx_ios/audio/ManxAudioOutput.m
+@@ -0,0 +1,147 @@
++#import "ManxAudioOutput.h"
++#import "PcmQueue.h"
++#import "model2recomp/model2recomp.h"
++#import <AudioToolbox/AudioToolbox.h>
++#import <AVFoundation/AVFoundation.h>
++#import <UIKit/UIKit.h>
++
++enum { OutputBlockFrames = 512, OutputBuffers = 3 };
++
++static void submitPCM(void *context, const int16_t *samples, unsigned frames)
++{
++    manx_pcm_push(context, samples, frames);
++}
++
++static void fillBuffer(void *context, AudioQueueRef audio, AudioQueueBufferRef buffer)
++{
++    ManxPcmQueue *pcm = context;
++    manx_pcm_pull(pcm, buffer->mAudioData, OutputBlockFrames);
++    buffer->mAudioDataByteSize = OutputBlockFrames * 2 * sizeof(int16_t);
++    AudioQueueEnqueueBuffer(audio, buffer, 0, NULL);
++}
++
++@implementation ManxAudioOutput {
++    ManxPcmQueue _pcm;
++    AudioQueueRef _audio;
++    BOOL _attached, _interrupted, _foreground, _pcmInitialized;
++}
++
++- (instancetype)init {
++    if ((self = [super init])) {
++        if (pthread_mutex_init(&_pcm.lock, NULL))
++            return nil;
++        _pcmInitialized = YES;
++    }
++    return self;
++}
++
++- (void)updateOutput {
++    if (!_attached || !_foreground || _interrupted) {
++        manx_pcm_set_active(&_pcm, false);
++        if (_audio) {
++            AudioQueueStop(_audio, true);
++            AudioQueueDispose(_audio, true);
++            _audio = NULL;
++        }
++        return;
++    }
++    if (_audio)
++        return;
++    NSError *error = nil;
++    AVAudioSession *session = AVAudioSession.sharedInstance;
++    if (![session setCategory:AVAudioSessionCategoryPlayback error:&error] ||
++        ![session setActive:YES error:&error]) {
++        NSLog(@"Manx audio activation failed: %@", error);
++        return;
++    }
++    const AudioStreamBasicDescription format = {
++        .mSampleRate = 44100, .mFormatID = kAudioFormatLinearPCM,
++        .mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
++        .mBytesPerPacket = 4, .mFramesPerPacket = 1, .mBytesPerFrame = 4,
++        .mChannelsPerFrame = 2, .mBitsPerChannel = 16
++    };
++    OSStatus status = AudioQueueNewOutput(&format, fillBuffer, &_pcm, NULL, NULL, 0, &_audio);
++    if (status != noErr) {
++        _audio = NULL;
++        NSLog(@"Manx AudioQueue creation failed: %d", (int)status);
++        return;
++    }
++    for (unsigned i = 0; i < OutputBuffers && status == noErr; ++i) {
++        AudioQueueBufferRef buffer = NULL;
++        status = AudioQueueAllocateBuffer(_audio, OutputBlockFrames * 4, &buffer);
++        if (status == noErr) {
++            manx_pcm_pull(&_pcm, buffer->mAudioData, OutputBlockFrames);
++            buffer->mAudioDataByteSize = OutputBlockFrames * 4;
++            status = AudioQueueEnqueueBuffer(_audio, buffer, 0, NULL);
++        }
++    }
++    if (status == noErr)
++        status = AudioQueueStart(_audio, NULL);
++    if (status == noErr) {
++        manx_pcm_set_active(&_pcm, true);
++    } else {
++        NSLog(@"Manx AudioQueue startup failed: %d", (int)status);
++        AudioQueueDispose(_audio, true);
++        _audio = NULL;
++    }
++}
++
++- (void)attach {
++    NSAssert(NSThread.isMainThread, @"Audio lifecycle is controlled on the main thread.");
++    if (_attached)
++        return;
++    _attached = YES;
++    _foreground = UIApplication.sharedApplication.applicationState == UIApplicationStateActive;
++    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
++    [center addObserver:self selector:@selector(didBecomeActive:) name:UIApplicationDidBecomeActiveNotification object:nil];
++    [center addObserver:self selector:@selector(willResignActive:) name:UIApplicationWillResignActiveNotification object:nil];
++    [center addObserver:self selector:@selector(interruption:) name:AVAudioSessionInterruptionNotification object:nil];
++    model2recomp_set_pcm_sink(submitPCM, &_pcm);
++    [self updateOutput];
++}
++
++- (void)didBecomeActive:(NSNotification *)notification {
++    (void)notification;
++    _foreground = YES;
++    [self updateOutput];
++}
++
++- (void)willResignActive:(NSNotification *)notification {
++    (void)notification;
++    _foreground = NO;
++    [self updateOutput];
++}
++
++- (void)interruption:(NSNotification *)notification {
++    NSNumber *type = notification.userInfo[AVAudioSessionInterruptionTypeKey];
++    if (!type)
++        return;
++    dispatch_async(dispatch_get_main_queue(), ^{
++        if (!self->_attached)
++            return;
++        self->_interrupted = type.unsignedIntegerValue == AVAudioSessionInterruptionTypeBegan;
++        [self updateOutput];
++    });
++}
++
++- (void)detach {
++    NSAssert(NSThread.isMainThread, @"Audio lifecycle is controlled on the main thread.");
++    if (!_attached)
++        return;
++    model2recomp_set_pcm_sink(NULL, NULL);
++    _attached = NO;
++    _interrupted = NO;
++    [NSNotificationCenter.defaultCenter removeObserver:self];
++    [self updateOutput];
++}
++
++- (void)dealloc {
++    [NSNotificationCenter.defaultCenter removeObserver:self];
++    if (_pcmInitialized) {
++        manx_pcm_set_active(&_pcm, false);
++        if (_audio)
++            AudioQueueDispose(_audio, true);
++        pthread_mutex_destroy(&_pcm.lock);
++    }
++}
++@end
+diff --git a/ports/manx_ios/audio/PcmQueue.c b/ports/manx_ios/audio/PcmQueue.c
+new file mode 100644
+index 0000000..9a786bb
+--- /dev/null
++++ b/ports/manx_ios/audio/PcmQueue.c
+@@ -0,0 +1,51 @@
++#include "PcmQueue.h"
++#include <string.h>
++
++void manx_pcm_set_active(ManxPcmQueue *queue, bool active)
++{
++    pthread_mutex_lock(&queue->lock);
++    if (queue->active != active) {
++        queue->active = active;
++        queue->read = queue->count = 0;
++    }
++    pthread_mutex_unlock(&queue->lock);
++}
++
++size_t manx_pcm_push(ManxPcmQueue *queue, const int16_t *samples, size_t frames)
++{
++    pthread_mutex_lock(&queue->lock);
++    if (!queue->active) {
++        pthread_mutex_unlock(&queue->lock);
++        return 0;
++    }
++    size_t writable = MANX_PCM_QUEUE_CAPACITY - queue->count;
++    if (frames > writable)
++        frames = writable;
++    for (size_t i = 0; i < frames; ++i) {
++        size_t position = (queue->read + queue->count + i) % MANX_PCM_QUEUE_CAPACITY;
++        queue->samples[position][0] = samples[i * 2];
++        queue->samples[position][1] = samples[i * 2 + 1];
++    }
++    queue->count += frames;
++    pthread_mutex_unlock(&queue->lock);
++    return frames;
++}
++
++size_t manx_pcm_pull(ManxPcmQueue *queue, int16_t *samples, size_t frames)
++{
++    size_t copied = 0;
++    if (!pthread_mutex_trylock(&queue->lock)) {
++        if (queue->active) {
++            copied = queue->count < frames ? queue->count : frames;
++            for (size_t i = 0; i < copied; ++i) {
++                samples[i * 2] = queue->samples[queue->read][0];
++                samples[i * 2 + 1] = queue->samples[queue->read][1];
++                queue->read = (queue->read + 1) % MANX_PCM_QUEUE_CAPACITY;
++            }
++            queue->count -= copied;
++        }
++        pthread_mutex_unlock(&queue->lock);
++    }
++    memset(samples + copied * 2, 0, (frames - copied) * 2 * sizeof(*samples));
++    return copied;
++}
+diff --git a/ports/manx_ios/audio/PcmQueue.h b/ports/manx_ios/audio/PcmQueue.h
+new file mode 100644
+index 0000000..afdd81e
+--- /dev/null
++++ b/ports/manx_ios/audio/PcmQueue.h
+@@ -0,0 +1,19 @@
++#pragma once
++#include <pthread.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++enum { MANX_PCM_QUEUE_CAPACITY = 4096 };
++
++typedef struct {
++    pthread_mutex_t lock;
++    int16_t samples[MANX_PCM_QUEUE_CAPACITY][2];
++    size_t read, count;
++    bool active;
++} ManxPcmQueue;
++
++void manx_pcm_set_active(ManxPcmQueue *queue, bool active);
++size_t manx_pcm_push(ManxPcmQueue *queue, const int16_t *samples, size_t frames);
++/* Audio consumer never blocks and zero-fills an underrun. */
++size_t manx_pcm_pull(ManxPcmQueue *queue, int16_t *samples, size_t frames);
+diff --git a/ports/manx_ios/audio/README.md b/ports/manx_ios/audio/README.md
+new file mode 100644
+index 0000000..9b2f383
+--- /dev/null
++++ b/ports/manx_ios/audio/README.md
+@@ -0,0 +1,43 @@
++# Rev D Twin local audio verification
++
++The optional local backend uses Supermodel at commit
++`a1e8fba21f6c28829a10e1bf734c315a7f9bc968`. Its SCSP and bundled Musashi
++files are GPL-3.0-or-later under the checked source notices. The SCSP file
++also credits BSD-3-Clause MAME portions. The build takes those sources from
++an existing checkout and keeps the license beside the local archive.
++This checkpoint contains adapter sources and no vendored emulator code,
++ROMs, generated game code, PCM recordings, or binaries.
++
++Use the already verified Twin EEPROM and already lifted Rev D C sources.
++The Linux scripts take local input paths and do not fetch or publish files.
++
++```sh
++private=/absolute/path/to/private-run
++python3 ports/manx_ios/audio/prepare_sound.py /absolute/path/to/manxtt.zip "$private/sound"
++ports/manx_ios/audio/build_local_scsp.sh /absolute/path/to/pinned-Supermodel "$private/scsp"
++cp "$private/sound/"*.bin "$private/roms/"
++MANX_SCSP_ARCHIVE="$private/scsp/libmanx-scsp.a" \
++    tests/headless/link_manx.sh "$private/recomp" "$private/headless-audio"
++
++MANX_EEPROM_SEED="$private/twin.eeprom" \
++MANX_PCM_FIRST_FIELD=2900 MANX_PCM_LAST_FIELD=3199 \
++MANX_PCM_RAW="$private/race-audio.s16le" \
++MANX_INPUT_SCRIPT='C:1400-1405,R:1490-1495,R:1590-1595,R:1690-1695,R:1900-1905,R:2200-2205,R:2500-2505,A:2450-3300,B:3000-3030,L:2860-2890,D:3140-3170' \
++MODEL2_MAX_FRAMES=3205 MODEL2_SCREENSHOT="$private/audio-race.ppm" \
++    timeout 145s "$private/headless-audio" "$private/roms" "Rev D Twin" 1
++
++cc -std=c17 -Wall -Wextra -Werror -pthread tests/headless/test_manx_pcm.c \
++    ports/manx_ios/audio/PcmQueue.c -o "$private/test-pcm"
++"$private/test-pcm" "$private/race-audio.s16le"
++```
++
++PCM is 44,100 Hz interleaved stereo signed 16-bit. The verified race window
++contains 229,990 frames. The capture is for local testing. Keep it outside
++the source checkout.
++
++The iOS host retains `ManxAudioOutput`, calls `attach` before starting the
++board worker and calls `detach` after joining it. The adapter receives PCM
++through the shared runtime sink. It closes the device and clears the queue
++when the application resigns activity or audio is interrupted. Foreground
++return opens a new output queue. UIKit, AVFoundation and AudioToolbox
++integration still requires an authorized iPhoneOS link and device check.
+diff --git a/ports/manx_ios/audio/build_local_scsp.sh b/ports/manx_ios/audio/build_local_scsp.sh
+new file mode 100755
+index 0000000..357ba8c
+--- /dev/null
++++ b/ports/manx_ios/audio/build_local_scsp.sh
+@@ -0,0 +1,62 @@
++#!/bin/sh
++set -eu
++source_root=$(realpath "${1:?Pinned Supermodel checkout}")
++output=${2:?Fresh local output directory}
++case "$output" in /*) ;; *) output="$PWD/$output";; esac
++mode=${3:-local}
++target_cc() {
++    if test "$mode" = iphoneos; then
++        xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -isysroot "$sdk" "$@"
++    else
++        "${CC:-cc}" "$@"
++    fi
++}
++target_cxx() {
++    if test "$mode" = iphoneos; then
++        xcrun --sdk iphoneos clang++ -target arm64-apple-ios16.0 -isysroot "$sdk" "$@"
++    else
++        "${CXX:-c++}" "$@"
++    fi
++}
++case "$mode" in
++    local) ;;
++    iphoneos) sdk=$(xcrun --sdk iphoneos --show-sdk-path);;
++    *) exit 64;;
++esac
++here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
++test "$(git -C "$source_root" rev-parse HEAD)" = a1e8fba21f6c28829a10e1bf734c315a7f9bc968
++test -z "$(git -C "$source_root" status --porcelain -- Src/Sound Src/CPU/68K/Musashi Src/OSD/SDL/Types.h)"
++umask 077
++mkdir "$output"
++cp "$source_root/Docs/LICENSE.txt" "$output/Supermodel-LICENSE.txt"
++scsp="$source_root/Src/Sound"
++musashi="$source_root/Src/CPU/68K/Musashi"
++python3 - "$scsp/SCSP.cpp" "$output/SCSP.cpp" <<'PY'
++from pathlib import Path
++import sys
++source = Path(sys.argv[1]).read_text()
++start = source.index("// Save state helpers:")
++end = source.index("void SCSP_SetBuffers(", start)
++Path(sys.argv[2]).write_text(source[:start] + source[end:])
++PY
++"${HOST_CC:-cc}" -O2 "$musashi/m68kmake.c" -o "$output/m68kmake"
++"$output/m68kmake" "$output" "$musashi/m68k_in.c"
++for unit in m68kcpu m68kops m68kopac m68kopdm m68kopnz; do
++    file="$output/$unit.c"
++    if test "$unit" = m68kcpu; then file="$musashi/$unit.c"; fi
++    target_cc -std=gnu11 -O2 -I"$musashi" -I"$output" -I"$source_root/Src/OSD/SDL" -c "$file" -o "$output/$unit.o"
++done
++for unit in SCSP SCSPDSP LocalScsp; do
++    case "$unit" in
++        SCSP) file="$output/SCSP.cpp";;
++        SCSPDSP) file="$scsp/SCSPDSP.cpp";;
++        LocalScsp) file="$here/LocalScsp.cpp";;
++    esac
++    target_cxx -std=c++17 -O2 -fno-strict-aliasing -I"$here/shim" -I"$scsp" \
++        -I"$source_root/Src/OSD/SDL" -I"$musashi" -c "$file" -o "$output/$unit.o"
++done
++if test "$mode" = iphoneos; then
++    xcrun --sdk iphoneos ar rcs "$output/libmanx-scsp.a" "$output"/*.o
++else
++    "${AR:-ar}" rcs "$output/libmanx-scsp.a" "$output"/*.o
++fi
+diff --git a/ports/manx_ios/audio/prepare_sound.py b/ports/manx_ios/audio/prepare_sound.py
+new file mode 100644
+index 0000000..ed19d12
+--- /dev/null
++++ b/ports/manx_ios/audio/prepare_sound.py
+@@ -0,0 +1,43 @@
++"""Prepare private Rev D 68000 and SCSP images using verified chip CRCs."""
++import argparse
++from pathlib import Path
++import struct
++import zipfile
++import zlib
++
++PROGRAM = (0xAD6F40EC, 0x40000)
++SAMPLE_CRC = (0x1BCB2283, 0x0DC6A860, 0xCA4A803C, 0xE41892EA)
++
++
++def prepare(rom, destination):
++    with zipfile.ZipFile(rom) as archive:
++        entries = {(entry.CRC, entry.file_size): entry for entry in archive.infolist()}
++
++        def chip(crc, size):
++            entry = entries.get((crc, size))
++            if entry is None:
++                raise ValueError(f"Missing Rev D sound chip with CRC {crc:08x}")
++            raw = archive.read(entry)
++            if len(raw) != size or zlib.crc32(raw) != crc:
++                raise ValueError("Sound chip verification failed")
++            # These chip dumps already contain little-endian 16-bit words.
++            return raw
++
++        program = chip(*PROGRAM) + bytes(0x40000)
++        sp_hi, sp_lo, pc_hi, pc_lo = struct.unpack_from("<4H", program)
++        sp, pc = (sp_hi << 16) | sp_lo, (pc_hi << 16) | pc_lo
++        if not 0 < sp <= 0x80000 or sp % 2 or not 0x600000 <= pc < 0x680000 or pc % 2:
++            raise ValueError("Rev D reset vector is outside Model 2 sound RAM/ROM")
++        samples = b"".join(chip(crc, 0x200000) for crc in SAMPLE_CRC)
++    destination.mkdir(mode=0o700)
++    for name, data in (("sound_program.bin", program), ("sound_samples.bin", samples)):
++        with (destination / name).open("xb") as output:
++            output.write(data)
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("rom", type=Path)
++    parser.add_argument("destination", type=Path)
++    args = parser.parse_args()
++    prepare(args.rom, args.destination)
+diff --git a/ports/manx_ios/audio/shim/BlockFile.h b/ports/manx_ios/audio/shim/BlockFile.h
+new file mode 100644
+index 0000000..5759175
+--- /dev/null
++++ b/ports/manx_ios/audio/shim/BlockFile.h
+@@ -0,0 +1,2 @@
++#pragma once
++class CBlockFile;
+diff --git a/ports/manx_ios/audio/shim/Supermodel.h b/ports/manx_ios/audio/shim/Supermodel.h
+new file mode 100644
+index 0000000..f26be5b
+--- /dev/null
++++ b/ports/manx_ios/audio/shim/Supermodel.h
+@@ -0,0 +1,8 @@
++#pragma once
++#include "Types.h"
++#include <cstdio>
++template<class... Args> void ErrorLog(const char *format, Args... args)
++{
++    std::fprintf(stderr, format, args...);
++    std::fputc('\n', stderr);
++}
+diff --git a/ports/manx_ios/audio/shim/Util/NewConfig.h b/ports/manx_ios/audio/shim/Util/NewConfig.h
+new file mode 100644
+index 0000000..d9fae5d
+--- /dev/null
++++ b/ports/manx_ios/audio/shim/Util/NewConfig.h
+@@ -0,0 +1,8 @@
++#pragma once
++namespace Util::Config {
++struct Node {
++    const Node &operator[](const char *) const { return *this; }
++    const Node &Get(const char *) const { return *this; }
++    template<class T> T ValueAs() const { return T{}; }
++};
++}
+diff --git a/ports/manx_ios/game/functions.h b/ports/manx_ios/game/functions.h
+new file mode 100644
+index 0000000..db750a8
+--- /dev/null
++++ b/ports/manx_ios/game/functions.h
+@@ -0,0 +1,5 @@
++#pragma once
++#include "model2recomp/i960.h"
++#include "model2recomp/bus.h"
++#include "model2recomp/func_table.h"
++void game_register_all(void);
+diff --git a/ports/manx_ios/native/NativeMain.m b/ports/manx_ios/native/NativeMain.m
+new file mode 100644
+index 0000000..4683e3a
+--- /dev/null
++++ b/ports/manx_ios/native/NativeMain.m
+@@ -0,0 +1,205 @@
++#import <UIKit/UIKit.h>
++#import <MetalKit/MetalKit.h>
++#import <GameController/GameController.h>
++#import <CoreMotion/CoreMotion.h>
++#import <math.h>
++#import "NativePlatform.h"
++#import "ManxAudioOutput.h"
++
++@interface ManxController : UIViewController <MTKViewDelegate>
++@end
++
++@implementation ManxController {
++    id<MTLCommandQueue> _commands;
++    id<MTLRenderPipelineState> _pipeline;
++    ManxAudioOutput *_audio;
++    NSMutableData *_bytes;
++    UIStackView *_touch;
++    CMMotionManager *_motion;
++    double _neutral;
++    NSInteger _orientation;
++    BOOL _centered, _motionEnabled;
++    unsigned _held;
++}
++
++- (void)loadView {
++    MTKView *view = [[MTKView alloc] initWithFrame:CGRectZero device:MTLCreateSystemDefaultDevice()];
++    view.colorPixelFormat = MTLPixelFormatBGRA8Unorm;
++    view.clearColor = MTLClearColorMake(0, 0, 0, 1);
++    view.preferredFramesPerSecond = 60;
++    view.delegate = self;
++    _commands = [view.device newCommandQueue];
++    id<MTLLibrary> library = [view.device newDefaultLibrary];
++    MTLRenderPipelineDescriptor *descriptor = [MTLRenderPipelineDescriptor new];
++    descriptor.colorAttachments[0].pixelFormat = view.colorPixelFormat;
++    descriptor.vertexFunction = [library newFunctionWithName:@"manxVertex"];
++    descriptor.fragmentFunction = [library newFunctionWithName:@"manxFragment"];
++    if (descriptor.vertexFunction && descriptor.fragmentFunction)
++        _pipeline = [view.device newRenderPipelineStateWithDescriptor:descriptor error:nil];
++    _bytes = [NSMutableData dataWithLength:ManxFrameBytes];
++    _motion = [CMMotionManager new];
++    _motion.deviceMotionUpdateInterval = 0.01;
++    _motionEnabled = YES;
++    self.view = view;
++    _touch = [UIStackView new];
++    _touch.spacing = 10;
++    _touch.distribution = UIStackViewDistributionFillEqually;
++    _touch.translatesAutoresizingMaskIntoConstraints = NO;
++    NSArray *titles = @[@"◀", @"▶", @"브레이크", @"가속", @"코인", @"시작", @"모션"];
++    for (NSUInteger i = 0; i < titles.count; ++i) {
++        UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
++        button.tag = 1 << i;
++        button.configuration = [UIButtonConfiguration tintedButtonConfiguration];
++        [button setTitle:titles[i] forState:UIControlStateNormal];
++        if (i == 6) {
++            [button addTarget:self action:@selector(toggleMotion) forControlEvents:UIControlEventTouchUpInside];
++        } else {
++            [button addTarget:self action:@selector(down:) forControlEvents:UIControlEventTouchDown];
++            [button addTarget:self action:@selector(up:) forControlEvents:UIControlEventTouchUpInside |
++                UIControlEventTouchUpOutside | UIControlEventTouchCancel | UIControlEventTouchDragExit];
++        }
++        [_touch addArrangedSubview:button];
++    }
++    [view addSubview:_touch];
++    UILayoutGuide *safe = view.safeAreaLayoutGuide;
++    [NSLayoutConstraint activateConstraints:@[
++        [_touch.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:12],
++        [_touch.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12],
++        [_touch.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12],
++        [_touch.heightAnchor constraintEqualToConstant:52]
++    ]];
++}
++
++- (void)viewDidLoad {
++    [super viewDidLoad];
++    _audio = [ManxAudioOutput new];
++    [_audio attach];
++    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
++    [center addObserver:self selector:@selector(appDidBecomeActive:) name:UIApplicationDidBecomeActiveNotification object:nil];
++    [center addObserver:self selector:@selector(appWillResignActive:) name:UIApplicationWillResignActiveNotification object:nil];
++    if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive)
++        [self resume];
++    NSURL *inside = [NSBundle.mainBundle URLForResource:@"manxtt" withExtension:nil];
++    NSURL *documents = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
++    NSURL *data = inside ?: [documents URLByAppendingPathComponent:@"manxtt" isDirectory:YES];
++    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++        int result = manx_host_run(data.fileSystemRepresentation);
++        dispatch_async(dispatch_get_main_queue(), ^{
++            [self->_audio detach];
++            [self pause];
++            if (result) {
++                UIAlertController *error = [UIAlertController alertControllerWithTitle:@"게임 시작 실패"
++                    message:@"Rev D Twin 입력과 사운드 파일을 확인해 주세요." preferredStyle:UIAlertControllerStyleAlert];
++                [error addAction:[UIAlertAction actionWithTitle:@"확인" style:UIAlertActionStyleCancel handler:nil]];
++                [self presentViewController:error animated:YES completion:nil];
++            }
++        });
++    });
++}
++
++- (void)down:(UIButton *)sender { _held |= (unsigned)sender.tag; }
++- (void)up:(UIButton *)sender { _held &= ~(unsigned)sender.tag; }
++- (void)toggleMotion {
++    _motionEnabled = !_motionEnabled;
++    _centered = NO;
++    if (_motionEnabled) [_motion startDeviceMotionUpdates];
++    else [_motion stopDeviceMotionUpdates];
++}
++- (void)appDidBecomeActive:(NSNotification *)note { (void)note; [self resume]; }
++- (void)appWillResignActive:(NSNotification *)note { (void)note; [self pause]; }
++- (void)resume {
++    _centered = NO;
++    if (_motionEnabled) [_motion startDeviceMotionUpdates];
++    manx_host_set_active(true);
++    ((MTKView *)self.view).paused = NO;
++}
++- (void)pause {
++    _held = 0;
++    manx_host_set_active(false);
++    [_motion stopDeviceMotionUpdates];
++    ((MTKView *)self.view).paused = YES;
++}
++
++- (void)updateInputs {
++    GCExtendedGamepad *pad = nil;
++    for (GCController *controller in GCController.controllers)
++        if ((pad = controller.extendedGamepad)) break;
++    if (_touch.hidden != (pad != nil)) _held = 0;
++    _touch.hidden = pad != nil;
++    double lean = pad ? pad.leftThumbstick.xAxis.value : !!(_held & 2) - !!(_held & 1);
++    CMDeviceMotion *sample = _motion.deviceMotion;
++    UIInterfaceOrientation orientation = self.view.window.windowScene.interfaceOrientation;
++    if (orientation != _orientation) {
++        _orientation = orientation;
++        _centered = NO;
++    }
++    if (_motionEnabled && sample && hypot(sample.gravity.x, sample.gravity.y) > 0.25 &&
++        UIInterfaceOrientationIsLandscape(orientation)) {
++        double sign = orientation == UIInterfaceOrientationLandscapeLeft ? 1 : -1;
++        double angle = atan2(sign * sample.gravity.y, sign * sample.gravity.x);
++        if (!_centered) { _neutral = angle; _centered = YES; }
++        double delta = remainder(angle - _neutral, 2 * M_PI) * 180 / M_PI;
++        lean = copysign(fmin(1, fmax(0, fabs(delta) - 1.5) / 13.5), delta);
++    }
++    ManxInput input = {
++        .gas = pad ? lround(255 * pad.rightTrigger.value) : (_held & 8 ? 255 : 0),
++        .brake = pad ? lround(255 * pad.leftTrigger.value) : (_held & 4 ? 255 : 0),
++        .steering = 128 - (int)(127 * fmax(-1, fmin(1, lean))),
++        .coin = pad ? pad.buttonOptions.isPressed : !!(_held & 16),
++        .start = pad ? pad.buttonMenu.isPressed : !!(_held & 32)
++    };
++    manx_host_set_input(input);
++}
++
++- (void)drawInMTKView:(MTKView *)view {
++    [self updateInputs];
++    if (!_pipeline || !manx_host_copy_frame(_bytes.mutableBytes))
++        return;
++    MTLRenderPassDescriptor *pass = view.currentRenderPassDescriptor;
++    id<CAMetalDrawable> drawable = view.currentDrawable;
++    if (!pass || !drawable)
++        return;
++    MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
++        width:ManxWidth height:ManxHeight mipmapped:NO];
++    descriptor.storageMode = MTLStorageModeShared;
++    descriptor.usage = MTLTextureUsageShaderRead;
++    id<MTLTexture> texture = [view.device newTextureWithDescriptor:descriptor];
++    if (!texture)
++        return;
++    [texture replaceRegion:MTLRegionMake2D(0, 0, ManxWidth, ManxHeight) mipmapLevel:0
++                  withBytes:_bytes.bytes bytesPerRow:ManxWidth * 4];
++    id<MTLCommandBuffer> commands = [_commands commandBuffer];
++    id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
++    CGSize size = view.drawableSize;
++    double scale = fmin(size.width / ManxWidth, size.height / ManxHeight);
++    [encoder setViewport:(MTLViewport){(size.width - ManxWidth * scale) / 2,
++        (size.height - ManxHeight * scale) / 2, ManxWidth * scale, ManxHeight * scale, 0, 1}];
++    [encoder setRenderPipelineState:_pipeline];
++    [encoder setFragmentTexture:texture atIndex:0];
++    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++    [encoder endEncoding];
++    [commands presentDrawable:drawable];
++    [commands commit];
++}
++- (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size { (void)view; (void)size; }
++- (void)dealloc { [NSNotificationCenter.defaultCenter removeObserver:self]; }
++@end
++
++@interface ManxApp : UIResponder <UIApplicationDelegate>
++@property(nonatomic, strong) UIWindow *window;
++@end
++@implementation ManxApp
++- (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)options {
++    (void)application; (void)options;
++    self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
++    self.window.rootViewController = [ManxController new];
++    [self.window makeKeyAndVisible];
++    return YES;
++}
++@end
++
++int main(int argc, char **argv) {
++    @autoreleasepool {
++        return UIApplicationMain(argc, argv, nil, NSStringFromClass(ManxApp.class));
++    }
++}
+diff --git a/ports/manx_ios/native/NativePlatform.c b/ports/manx_ios/native/NativePlatform.c
+new file mode 100644
+index 0000000..34eba2d
+--- /dev/null
++++ b/ports/manx_ios/native/NativePlatform.c
+@@ -0,0 +1,154 @@
++#define _POSIX_C_SOURCE 200809L
++#include "NativePlatform.h"
++#include "SDL.h"
++#include "model2recomp/io.h"
++#include "model2recomp/platform.h"
++#include <pthread.h>
++#include <setjmp.h>
++#include <string.h>
++#include <stdio.h>
++#include <time.h>
++
++static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t wake = PTHREAD_COND_INITIALIZER;
++static bool active, stopped, ready;
++static ManxInput input = {.steering = 128};
++static ManxInput boardInput;
++static uint8_t frame[ManxFrameBytes];
++static jmp_buf guestExit;
++static const char *romDirectory;
++static uint64_t pausedAt, pausedTotal;
++
++static uint64_t millis(void)
++{
++    struct timespec now;
++    clock_gettime(CLOCK_MONOTONIC, &now);
++    return (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
++}
++
++uint32_t SDL_GetTicks(void)
++{
++    pthread_mutex_lock(&lock);
++    uint64_t elapsed = (pausedAt ? pausedAt : millis()) - pausedTotal;
++    pthread_mutex_unlock(&lock);
++    return (uint32_t)elapsed;
++}
++
++void manx_host_set_active(bool value)
++{
++    pthread_mutex_lock(&lock);
++    if (active != value) {
++        if (value && pausedAt) {
++            pausedTotal += millis() - pausedAt;
++            pausedAt = 0;
++        } else if (!value) {
++            pausedAt = millis();
++            input = (ManxInput){.steering = 128};
++        }
++        active = value;
++        pthread_cond_broadcast(&wake);
++    }
++    pthread_mutex_unlock(&lock);
++}
++
++void manx_host_set_input(ManxInput next)
++{
++    pthread_mutex_lock(&lock);
++    if (active)
++        input = next;
++    pthread_mutex_unlock(&lock);
++}
++
++bool manx_host_copy_frame(uint8_t *destination)
++{
++    pthread_mutex_lock(&lock);
++    bool available = ready;
++    if (available)
++        memcpy(destination, frame, sizeof frame);
++    pthread_mutex_unlock(&lock);
++    return available;
++}
++
++void manx_host_request_stop(void)
++{
++    pthread_mutex_lock(&lock);
++    stopped = true;
++    pthread_cond_broadcast(&wake);
++    pthread_mutex_unlock(&lock);
++}
++
++bool platform_poll_events(void)
++{
++    pthread_mutex_lock(&lock);
++    while (!active && !stopped)
++        pthread_cond_wait(&wake, &lock);
++    bool running = !stopped;
++    boardInput = input;
++    pthread_mutex_unlock(&lock);
++    sega5649_set_analog(0, boardInput.gas);
++    sega5649_set_analog(1, boardInput.brake);
++    sega5649_set_analog(2, boardInput.steering);
++    return running;
++}
++
++bool platform_init(const char *title, int width, int height, int scale)
++{
++    (void)title;
++    (void)scale;
++    if (width != ManxWidth || height != ManxHeight)
++        return false;
++    char path[1024];
++    int length = snprintf(path, sizeof path, "%s/twin.eeprom", romDirectory);
++    if (length < 0 || (size_t)length >= sizeof path)
++        return false;
++    FILE *file = fopen(path, "rb");
++    if (!file)
++        return false;
++    uint8_t image[128];
++    bool complete = fread(image, 1, sizeof image, file) == sizeof image &&
++                    fgetc(file) == EOF && !ferror(file);
++    fclose(file);
++    return complete && eeprom93c46_import(image, sizeof image);
++}
++void platform_shutdown(void) {}
++void platform_frame_sync(void) {}
++bool platform_fast_mode(void) { return false; }
++void platform_queue_audio(const int16_t *samples, int count) { (void)samples; (void)count; }
++void platform_get_mouse(int *x, int *y, bool *left, bool *right, bool *middle)
++{ *x = *y = 0; *left = *right = *middle = false; }
++bool platform_key_pressed(int key)
++{
++    return (key == SDL_SCANCODE_5 && boardInput.coin) ||
++           (key == SDL_SCANCODE_1 && boardInput.start);
++}
++
++void platform_present_frame(const uint8_t *pixels, int width, int height)
++{
++    if (!pixels || width != ManxWidth || height != ManxHeight)
++        return;
++    pthread_mutex_lock(&lock);
++    if (active && !stopped) {
++        memcpy(frame, pixels, sizeof frame);
++        ready = true;
++    }
++    pthread_mutex_unlock(&lock);
++}
++
++/* Called only on the synchronous C guest worker, after runtime shutdown. */
++_Noreturn void manx_native_guest_stopped(void) { longjmp(guestExit, 1); }
++
++int manx_corpus_main(int argc, char **argv);
++int manx_host_run(const char *rom_path)
++{
++    pthread_mutex_lock(&lock);
++    while (!active && !stopped)
++        pthread_cond_wait(&wake, &lock);
++    bool allowed = !stopped;
++    pthread_mutex_unlock(&lock);
++    if (!allowed || setjmp(guestExit))
++        return 0;
++
++    romDirectory = rom_path;
++    char *arguments[] = {"manx", (char *)rom_path, "Rev D Twin", "1", NULL};
++    return manx_corpus_main(4, arguments);
++}
+diff --git a/ports/manx_ios/native/NativePlatform.h b/ports/manx_ios/native/NativePlatform.h
+new file mode 100644
+index 0000000..ad24208
+--- /dev/null
++++ b/ports/manx_ios/native/NativePlatform.h
+@@ -0,0 +1,12 @@
++#pragma once
++#include <stdbool.h>
++#include <stdint.h>
++
++enum { ManxWidth = 496, ManxHeight = 384, ManxFrameBytes = ManxWidth * ManxHeight * 4 };
++typedef struct { uint8_t gas, brake, steering; bool coin, start; } ManxInput;
++
++void manx_host_set_active(bool active);
++void manx_host_set_input(ManxInput input);
++bool manx_host_copy_frame(uint8_t *frame);
++void manx_host_request_stop(void);
++int manx_host_run(const char *rom_path);
+diff --git a/ports/manx_ios/native/NativeShaders.metal b/ports/manx_ios/native/NativeShaders.metal
+new file mode 100644
+index 0000000..17c9762
+--- /dev/null
++++ b/ports/manx_ios/native/NativeShaders.metal
+@@ -0,0 +1,19 @@
++#include <metal_stdlib>
++using namespace metal;
++
++struct Vertex {
++    float4 position [[position]];
++    float2 uv;
++};
++
++vertex Vertex manxVertex(uint id [[vertex_id]])
++{
++    float2 p = float2((id << 1) & 2, id & 2);
++    return {float4(p * 2 - 1, 0, 1), float2(p.x, 1 - p.y)};
++}
++
++fragment float4 manxFragment(Vertex in [[stage_in]], texture2d<float> frame [[texture(0)]])
++{
++    constexpr sampler nearest(coord::normalized, filter::nearest, address::clamp_to_edge);
++    return frame.sample(nearest, in.uv);
++}
+diff --git a/ports/manx_ios/native/README.md b/ports/manx_ios/native/README.md
+new file mode 100644
+index 0000000..165ac8b
+--- /dev/null
++++ b/ports/manx_ios/native/README.md
+@@ -0,0 +1,22 @@
++# Private iPhoneOS target
++
++The native target links the same Rev D i960 translation, Model 2 runtime
++and optional SCSP backend used by the local tests. UIKit owns the scene
++and Metal presents the composited board framebuffer. The rendering path
++currently preserves the aspect ratio of the complete board image.
++Separate 3D expansion and 120 Hz interpolation are pending.
++
++Pass the existing verified runtime images and Twin EEPROM in a private
++directory. The iPhoneOS script stages precisely the named inputs and
++writes an unsigned IPA locally. It performs no network calls or signing.
++
++```sh
++ports/manx_ios/audio/build_local_scsp.sh /private/pinned-Supermodel /private/arm64-scsp iphoneos
++ports/manx_ios/native/build_iphoneos.sh \
++  /private/recomp /private/arm64-scsp/libmanx-scsp.a /private/roms \
++  /private/manx-output "APPROVED DISPLAY NAME" /private/approved-icon.png
++```
++
++The local Linux test links real Rev D code and SCSP, boots the board and
++exercises the native host frame mailbox plus pause, resume and a
++worker-only stop. It does not run UIKit or AudioQueue on Linux.
+diff --git a/ports/manx_ios/native/SDL.h b/ports/manx_ios/native/SDL.h
+new file mode 100644
+index 0000000..dadc3e0
+--- /dev/null
++++ b/ports/manx_ios/native/SDL.h
+@@ -0,0 +1,5 @@
++#pragma once
++#include <stdint.h>
++enum { SDL_SCANCODE_1, SDL_SCANCODE_2, SDL_SCANCODE_5,
++       SDL_SCANCODE_6, SDL_SCANCODE_9, SDL_SCANCODE_F2 };
++uint32_t SDL_GetTicks(void);
+diff --git a/ports/manx_ios/native/build_iphoneos.sh b/ports/manx_ios/native/build_iphoneos.sh
+new file mode 100755
+index 0000000..c99cb2b
+--- /dev/null
++++ b/ports/manx_ios/native/build_iphoneos.sh
+@@ -0,0 +1,62 @@
++#!/bin/sh
++set -eu
++# Run inside a private directory on a previously authorized macOS host.
++# No network, signing or publishing is performed by this script.
++here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
++root=$(CDPATH= cd -- "$here/../../.." && pwd)
++generated=${1:?Absolute generated Rev D C directory}
++scsp=${2:?Absolute iPhoneOS SCSP archive}
++roms=${3:?Absolute verified runtime ROM directory}
++output=${4:?Absolute fresh packaging directory}
++display_name=${5:?Approved display name}
++icon=${6:?Approved 1024px icon PNG}
++for path in "$generated" "$scsp" "$roms" "$output" "$icon"; do
++    case "$path" in /*) ;; *) exit 64;; esac
++done
++for input in program.bin data.bin polygons.bin textures.bin copro_tables.bin copro_data.bin     sound_program.bin sound_samples.bin twin.eeprom; do
++    test -s "$roms/$input"
++done
++test -f "$scsp"
++test -s "$icon"
++test ! -e "$output"
++sdk=$(xcrun --sdk iphoneos --show-sdk-path)
++iphone_clang() {
++    xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -isysroot "$sdk" "$@"
++}
++umask 077
++app="$output/Payload/ManxTT.app"
++mkdir -p "$app/manxtt"
++iphone_clang -std=c17 -O1 -I"$root/include" -I"$root/ports/manx_ios"     -Dmain=manx_corpus_main -c "$root/examples/corpus/main.c" -o "$output/corpus.o"
++
++iphone_clang -O2 -fobjc-arc -DMANX_NATIVE_HOST -DMANX_LOCAL_SCSP     -I"$root/include" -I"$root/ports/manx_ios" -I"$here" -I"$here/../audio"     "$here/NativeMain.m" "$here/NativePlatform.c"     "$here/../audio/ManxAudioOutput.m" "$here/../audio/PcmQueue.c" "$output/corpus.o"     "$root/src/model2recomp.c" "$root/src/i960.c" "$root/src/bus.c" "$root/src/func_table.c"     "$root/src/video.c" "$root/src/geometry.c" "$root/src/copro.c" "$root/src/sound.c"     "$root/src/io.c" "$root/src/timer.c" "$root/src/eeprom.c"     "$generated"/game_code_*.c "$generated/game_register.c" "$scsp"     -framework Foundation -framework UIKit -framework Metal -framework MetalKit     -framework CoreMotion -framework GameController -framework AudioToolbox     -framework AVFoundation -lc++ -o "$app/ManxTT"
++
++xcrun --sdk iphoneos metal -c "$here/NativeShaders.metal" -o "$output/NativeShaders.air"
++xcrun --sdk iphoneos metallib "$output/NativeShaders.air" -o "$app/default.metallib"
++python3 - "$app/Info.plist" "$display_name" <<'PY'
++import plistlib
++import sys
++
++with open(sys.argv[1], "wb") as info:
++    plistlib.dump(dict(
++        CFBundleIdentifier="org.model2revdtwin.manxtt", CFBundleExecutable="ManxTT",
++        CFBundleDisplayName=sys.argv[2], CFBundlePackageType="APPL",
++        CFBundleVersion="1", CFBundleShortVersionString="0.1",
++        LSRequiresIPhoneOS=True, MinimumOSVersion="16.0", UIDeviceFamily=[1, 2],
++        UISupportedInterfaceOrientations=["UIInterfaceOrientationLandscapeLeft",
++                                          "UIInterfaceOrientationLandscapeRight"],
++        NSMotionUsageDescription="Controls steering by tilting the device.",
++        CFBundleIcons={"CFBundlePrimaryIcon": {"CFBundleIconFiles": ["AppIcon"]}}
++    ), info)
++PY
++cp "$icon" "$app/AppIcon.png"
++for input in program.bin data.bin polygons.bin textures.bin copro_tables.bin copro_data.bin     sound_program.bin sound_samples.bin twin.eeprom; do
++    cp "$roms/$input" "$app/manxtt/$input"
++done
++cp "$root/LICENSE" "$app/Model2Recomp-LICENSE.txt"
++cp "$root/NOTICE" "$app/Model2Recomp-NOTICE.txt"
++cp "$root/LICENSES/BSD-3-Clause.txt" "$app/BSD-3-Clause.txt"
++cp "$(dirname -- "$scsp")/Supermodel-LICENSE.txt" "$app/Supermodel-LICENSE.txt"
++xcrun vtool -show-build "$app/ManxTT" | grep -q 'platform IOS'
++xcrun lipo -verify_arch arm64 "$app/ManxTT"
++(cd "$output" && zip -q -r ManxTT-RevD-Twin-unsigned.ipa Payload)
++unzip -tq "$output/ManxTT-RevD-Twin-unsigned.ipa"
+diff --git a/ports/manx_ios/revd_i960_entries.txt b/ports/manx_ios/revd_i960_entries.txt
+new file mode 100644
+index 0000000..2851b7b
+--- /dev/null
++++ b/ports/manx_ios/revd_i960_entries.txt
+@@ -0,0 +1,19 @@
++entry 00001804
++entry 0005F530
++
++# Internal checksum loop, reached by fallthrough and backward branch.
++label 0006B9D0
++label 0006B9D4
++
++# Operator-menu handler reached after BAL preservation.
++entry 0006FD60
++entry 00070F30 # Game Assignments
++entry 00009CC0 # Runtime state after leaving TEST MENU
++entry 000296D0 # Rev D post-warning runtime dispatch
++entry 00019BF0 # State reached after the SEGA logo
++entry 00029880 # Runtime dispatch after transmission selection
++entry 0002B530 # Race transition dispatch
++entry 0001D550 # Race transition dispatch
++entry 00065C50 # Race transition dispatch
++entry 000319C0 # Race initialization dispatch
++label 0006B3E4 # Extension word of the lda at 0x6B3E0
+diff --git a/src/bus.c b/src/bus.c
+index bd2a35e..f06a46b 100644
+--- a/src/bus.c
++++ b/src/bus.c
+@@ -574,7 +574,7 @@ uint32_t bus_read32(uint32_t addr)
+          * 32-byte 315-5649 register file where the original has 2KB of
+          * dual-port RAM and a command protocol. */
+         if (is_crx()) {
+-            if (d >= 0x20) return 0xFFFFFFFFu;
++            if (d >= 0x10) return 0xFFFFFFFFu;
+             return (uint32_t)sega5649_read((uint8_t)d)
+                  | ((uint32_t)sega5649_read((uint8_t)(d + 1)) << 16);
+         }
+@@ -699,6 +699,9 @@ uint16_t bus_read16(uint32_t addr)
+ {
+     addr &= ~1;
+ 
++    if (is_crx() && addr >= 0x01C00000 && addr < 0x01C00020)
++        return sega5649_read((uint8_t)((addr - 0x01C00000) >> 1));
++
+     /* Fast path for common regions */
+     if (addr >= 0x00500000 && addr < 0x00600000)
+         return mem_read16(s_workram, addr - 0x00500000);
+@@ -716,6 +719,9 @@ uint16_t bus_read16(uint32_t addr)
+ 
+ uint8_t bus_read8(uint32_t addr)
+ {
++    if (is_crx() && addr >= 0x01C00000 && addr < 0x01C00020)
++        return (addr & 1) ? 0 : sega5649_read((uint8_t)((addr - 0x01C00000) >> 1));
++
+     /* Fast path for common regions */
+     if (addr >= 0x00500000 && addr < 0x00600000)
+         return s_workram[addr - 0x00500000];
+@@ -952,7 +958,7 @@ void bus_write32(uint32_t addr, uint32_t val)
+     if (addr >= 0x01C00000 && addr < 0x01C01000) {
+         uint32_t d = (addr - 0x01C00000) >> 1;
+         if (is_crx()) {
+-            if (d < 0x20) {
++            if (d < 0x10) {
+                 sega5649_write((uint8_t)d, (uint8_t)val);
+                 sega5649_write((uint8_t)(d + 1), (uint8_t)(val >> 16));
+             }
+@@ -1075,6 +1081,11 @@ void bus_write16(uint32_t addr, uint16_t val)
+ {
+     addr &= ~1;
+ 
++    if (is_crx() && addr >= 0x01C00000 && addr < 0x01C00020) {
++        sega5649_write((uint8_t)((addr - 0x01C00000) >> 1), (uint8_t)val);
++        return;
++    }
++
+     /* Fast path for work RAM */
+     if (addr >= 0x00500000 && addr < 0x00600000) {
+         mem_write16(s_workram, addr - 0x00500000, val);
+@@ -1121,6 +1132,12 @@ void bus_write16(uint32_t addr, uint16_t val)
+ 
+ void bus_write8(uint32_t addr, uint8_t val)
+ {
++    if (is_crx() && addr >= 0x01C00000 && addr < 0x01C00020) {
++        if (!(addr & 1))
++            sega5649_write((uint8_t)((addr - 0x01C00000) >> 1), val);
++        return;
++    }
++
+     /* Fast path for work RAM */
+     if (addr >= 0x00500000 && addr < 0x00600000) {
+         s_workram[addr - 0x00500000] = val;
+diff --git a/src/func_table.c b/src/func_table.c
+index fe2c6f0..db49ed4 100644
+--- a/src/func_table.c
++++ b/src/func_table.c
+@@ -247,6 +247,15 @@ bool func_table_call(uint32_t i960_addr)
+         return false;
+     }
+ 
++    static int trace_low_stack = -1;
++    if (trace_low_stack < 0)
++        trace_low_stack = getenv("MODEL2_LOW_STACK") != NULL;
++    if (trace_low_stack && (I960_FP < 0x200000 || I960_SP < 0x200000)) {
++        fprintf(stderr, "[low-stack] caller=%08X entry=%08X fp=%08X sp=%08X pfp=%08X cache=%d\n",
++                g_cur_func, i960_addr, I960_FP, I960_SP, I960_PFP, g_i960.rcache_pos);
++        func_table_dump_ring();
++        abort();
++    }
+     s_call_depth++;
+     g_dispatches++;
+     {
+diff --git a/src/i960.c b/src/i960.c
+index c70acf1..c8b332e 100644
+--- a/src/i960.c
++++ b/src/i960.c
+@@ -11,6 +11,7 @@
+ #include "model2recomp/bus.h"
+ #include <string.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ 
+ /* Global CPU context */
+ I960Context g_i960;
+@@ -112,6 +113,14 @@ void i960_do_call(uint32_t target_addr, uint32_t return_addr)
+ void i960_do_ret(void)
+ {
+     uint32_t old_pfp = I960_PFP & ~0x3f;
++    static int trace = -1;
++    static unsigned reports;
++    if (trace < 0) trace = getenv("MODEL2_LOW_STACK") != NULL;
++    if (trace && old_pfp < 0x200000 && reports++ < 8) {
++        extern uint32_t g_cur_func;
++        fprintf(stderr, "[low-return] function=%08X fp=%08X sp=%08X pfp=%08X cache=%d\n",
++                g_cur_func, I960_FP, I960_SP, I960_PFP, g_i960.rcache_pos);
++    }
+     if (g_i960.rcache_pos > 0) {
+         /* Restore from cache */
+         g_i960.rcache_pos--;
+diff --git a/src/io.c b/src/io.c
+index 97fe9dc..f72b019 100644
+--- a/src/io.c
++++ b/src/io.c
+@@ -224,6 +224,13 @@ static uint8_t s_5649_port[8];
+ static uint8_t s_5649_config;     /* 1 = input, 0 = output; all inputs at reset */
+ static uint8_t s_5649_mode;
+ static uint8_t s_5649_analog_ch;
++static uint8_t s_5649_analog[8];
++
++void sega5649_set_analog(unsigned channel, uint8_t value)
++{
++    if (channel < 8)
++        s_5649_analog[channel] = value;
++}
+ 
+ void sega5649_reset(void)
+ {
+@@ -232,6 +239,7 @@ void sega5649_reset(void)
+     s_5649_config = 0xFF;
+     s_5649_mode = 0;
+     s_5649_analog_ch = 0;
++    memset(s_5649_analog, 0x80, sizeof(s_5649_analog));
+ }
+ 
+ uint8_t sega5649_read(uint8_t offset)
+@@ -252,12 +260,13 @@ uint8_t sega5649_read(uint8_t offset)
+          * put the chip in ctrlmode; the rest of the time it is the cabinet's
+          * coin/start/test inputs. Answering a flat 0xFF here is what left
+          * Over Rev polling port A twelve thousand times a run. */
+-        if (offset == 1)
++        if (offset == 1 && (s_5649_config & 2))
+             return eeprom93c46_port_b(io_get_input(0));
+         /* Port G in counter mode reads four 16-bit counters; nothing here
+          * drives them, so it falls through to the ordinary port read. */
+         if (s_5649_config & (1u << offset))
+-            return io_get_input(offset < 4 ? offset : 0);
++            return offset == 2 || offset == 3 ? io_get_input(offset - 1)
++                 : offset == 6 ? io_get_input(3) : 0;
+         return s_5649_port[offset];
+ 
+     /* RS-422 receive. No satellite cabinet on the other end. */
+@@ -269,11 +278,11 @@ uint8_t sega5649_read(uint8_t offset)
+     case 0x0D:
+         return 0x0C;
+ 
+-    /* Analog input, auto-incrementing through eight channels. Nothing here
+-     * has a wheel or a pedal yet, so every channel reads centred. */
+-    case 0x0F:
++    case 0x0F: {
++        uint8_t value = s_5649_analog[s_5649_analog_ch];
+         s_5649_analog_ch = (uint8_t)((s_5649_analog_ch + 1) & 7);
+-        return 0x80;
++        return value;
++    }
+     }
+     return 0xFF;
+ }
+@@ -344,6 +353,34 @@ void eeprom93c46_reset(void)
+     s_ee_in_bits = 0; s_ee_in = 0; s_ee_in_addr = 0;
+ }
+ 
++bool eeprom93c46_import(const uint8_t *bytes, size_t size)
++{
++    if (!bytes || size != EE_WORDS * 2 || s_ee_cs)
++        return false;
++    for (size_t i = 0; i < EE_WORDS; ++i)
++        s_ee[i] = (uint16_t)(bytes[2 * i] | ((uint16_t)bytes[2 * i + 1] << 8));
++    return true;
++}
++
++bool eeprom93c46_export(uint8_t *bytes, size_t size)
++{
++    if (!bytes || size != EE_WORDS * 2 || s_ee_cs)
++        return false;
++    for (size_t i = 0; i < EE_WORDS; ++i) {
++        bytes[2 * i] = (uint8_t)s_ee[i];
++        bytes[2 * i + 1] = (uint8_t)(s_ee[i] >> 8);
++    }
++    return true;
++}
++
++static void eeprom93c46_store(unsigned word, uint16_t value)
++{
++    if (getenv("MANX_EEPROM_TRACE"))
++        fprintf(stderr, "[93c46] byte %02x: %02x %02x -> %02x %02x\n",
++                word * 2, s_ee[word] & 255, s_ee[word] >> 8, value & 255, value >> 8);
++    s_ee[word] = value;
++}
++
+ /* One rising clock edge: take DI, and act once a whole command has arrived. */
+ static void eeprom93c46_clock_in(void)
+ {
+@@ -360,9 +397,9 @@ static void eeprom93c46_clock_in(void)
+         if (--s_ee_in_bits == 0) {
+             if (s_ee_write_enable) {
+                 if (s_ee_in_addr == 0xFF)
+-                    for (int i = 0; i < EE_WORDS; i++) s_ee[i] = s_ee_in;
++                    for (int i = 0; i < EE_WORDS; i++) eeprom93c46_store(i, s_ee_in);
+                 else
+-                    s_ee[s_ee_in_addr] = s_ee_in;
++                    eeprom93c46_store(s_ee_in_addr, s_ee_in);
+             }
+             s_ee_do = true;                /* ready again */
+         }
+@@ -393,7 +430,7 @@ static void eeprom93c46_clock_in(void)
+         if ((addr & 0x30) == 0x30) s_ee_write_enable = true;
+         else if ((addr & 0x30) == 0x00) s_ee_write_enable = false;
+         else if ((addr & 0x30) == 0x20 && s_ee_write_enable)
+-            for (int i = 0; i < EE_WORDS; i++) s_ee[i] = 0xFFFF;   /* ERAL */
++            for (int i = 0; i < EE_WORDS; i++) eeprom93c46_store(i, 0xFFFF);   /* ERAL */
+         else if ((addr & 0x30) == 0x10) {                          /* WRAL */
+             s_ee_in_addr = 0xFF;      /* all words; see the write completion */
+             s_ee_in_bits = 16;
+@@ -406,7 +443,7 @@ static void eeprom93c46_clock_in(void)
+         s_ee_in = 0;
+         break;
+     case 3:                                   /* ERASE */
+-        if (s_ee_write_enable) s_ee[addr] = 0xFFFF;
++        if (s_ee_write_enable) eeprom93c46_store(addr, 0xFFFF);
+         break;
+     }
+     s_ee_shift = 0;
+diff --git a/src/model2recomp.c b/src/model2recomp.c
+index c513d75..191b3d5 100644
+--- a/src/model2recomp.c
++++ b/src/model2recomp.c
+@@ -16,6 +16,7 @@
+ #include "model2recomp/timer.h"
+ #include "model2recomp/eeprom.h"
+ #include "model2recomp/platform.h"
++#include "model2recomp/field_clock.h"
+ #include <SDL.h>   /* SDL_SCANCODE_* used by the input polling below */
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -29,11 +30,20 @@ static long s_fields_done = 0;
+ static bool s_initialized = false;
+ 
+ /* Audio buffer for one frame (~735 stereo samples at 44100/60) */
+-#define AUDIO_SAMPLES_PER_FRAME 735
+-static int16_t s_audio_buffer[AUDIO_SAMPLES_PER_FRAME * 2];
++static model2_pcm_sink_t s_pcm_sink;
++static void *s_pcm_context;
++void model2recomp_set_pcm_sink(model2_pcm_sink_t sink, void *context)
++{
++    s_pcm_sink = sink;
++    s_pcm_context = context;
++}
++
++bool model2recomp_has_pcm_sink(void) { return s_pcm_sink != NULL; }
++
++static int16_t s_audio_buffer[MODEL2_PCM_MAX * 2];
++static Model2FieldClock s_field_clock;
+ 
+ /* Frame timing (microseconds per frame at ~57.5 Hz) */
+-#define FRAME_US 17391
+ 
+ bool model2recomp_init(const char *window_title, int scale, model2_variant_t variant)
+ {
+@@ -48,6 +58,8 @@ bool model2recomp_init(const char *window_title, int scale, model2_variant_t var
+         case MODEL2C_CRX:     printf("Model 2C-CRX\n"); break;
+     }
+ 
++    s_field_clock = (Model2FieldClock){0};
++
+     /* Initialize subsystems */
+     bus_set_variant(variant);
+     copro_set_variant(variant);
+@@ -134,6 +146,12 @@ bool model2recomp_load_rom(const char *rom_dir)
+     load_region(rom_dir, "copro_tables.bin", copro_load_tables, false);
+     load_region(rom_dir, "copro_data.bin",   copro_load_data,   false);
+ 
++#ifdef MANX_LOCAL_SCSP
++    if (!load_region(rom_dir, "sound_program.bin", sound_load_program, true) ||
++        !load_region(rom_dir, "sound_samples.bin", sound_load_samples, true) ||
++        !sound_start_backend())
++        return false;
++#endif
+     printf("[model2recomp] ROM loading complete\n");
+     return true;
+ }
+@@ -213,7 +231,11 @@ bool model2recomp_begin_frame(void)
+     if (platform_key_pressed(SDL_SCANCODE_6))     in0 &= ~IN0_COIN2;
+     if (platform_key_pressed(SDL_SCANCODE_9))     in0 &= ~IN0_SERVICE;
+     if (platform_key_pressed(SDL_SCANCODE_F2))    in0 &= ~IN0_TEST;
+-    if (platform_key_pressed(SDL_SCANCODE_1))     in0 &= ~IN0_START1;
++#if defined(MANX_HEADLESS) || defined(MANX_NATIVE_HOST)
++    if (platform_key_pressed(SDL_SCANCODE_1)) in0 &= ~0x40u;
++#else
++    if (platform_key_pressed(SDL_SCANCODE_1)) in0 &= ~IN0_START1;
++#endif
+     if (platform_key_pressed(SDL_SCANCODE_2))     in0 &= ~IN0_START2;
+     io_set_input(0, in0);
+ 
+@@ -224,16 +246,17 @@ bool model2recomp_begin_frame(void)
+     return true;
+ }
+ 
+-void model2recomp_end_frame(void)
++static void render_field(bool synchronize)
+ {
+     if (!s_initialized) return;
+ 
+     /* Advance timers */
+-    timer_tick(FRAME_US);
++    timer_tick(MODEL2_FIELD_US);
+ 
+     /* Run sound CPU and generate audio */
+     sound_run_frame();
+-    sound_generate_samples(s_audio_buffer, AUDIO_SAMPLES_PER_FRAME);
++    unsigned audio_frames = model2_field_pcm(&s_field_clock);
++    sound_generate_samples(s_audio_buffer, audio_frames);
+ 
+     /* Render video: 3D first into its own bitmap, then composite */
+     geo_render_polygons();
+@@ -246,10 +269,19 @@ void model2recomp_end_frame(void)
+     }
+ 
+     /* Queue audio */
+-    platform_queue_audio(s_audio_buffer, AUDIO_SAMPLES_PER_FRAME);
++    if (s_pcm_sink)
++        s_pcm_sink(s_pcm_context, s_audio_buffer, audio_frames);
++    else
++        platform_queue_audio(s_audio_buffer, audio_frames);
+ 
+     /* Frame sync */
+-    platform_frame_sync();
++    if (synchronize)
++        platform_frame_sync();
++}
++
++void model2recomp_end_frame(void)
++{
++    render_field(true);
+ }
+ 
+ void model2recomp_trigger_vblank(void)
+@@ -325,7 +357,9 @@ void model2recomp_dispatch_irq(void)
+             break;
+         case 2: {
+             I960Context saved = g_i960;
++            uint32_t saved_bal_link = g_bal_link;
+             func_table_call(handler);
++            g_bal_link = saved_bal_link;
+             g_i960 = saved;
+             break;
+         }
+@@ -366,17 +400,15 @@ void model2recomp_set_frame_limit(long fields)
+ 
+ uint32_t model2recomp_field_sync(void)
+ {
+-    static uint32_t s_next_field_ms = 0;
+     /* Dispatching the field's interrupts runs guest code, and guest code can
+      * ask for the field again - a busy-wait inside a handler does. Ending the
+      * frame a second time from inside the first presents a half-built one and
+      * loses the list the game was still writing. */
+     static bool s_in_field = false;
+ 
+-    uint32_t now = SDL_GetTicks();
+-    if (!s_in_field && (platform_fast_mode() || (int32_t)(now - s_next_field_ms) >= 0)) {
++    uint32_t now = SDL_GetTicks() * UINT32_C(1000);
++    if (!s_in_field && (platform_fast_mode() || model2_field_due(&s_field_clock, now))) {
+         s_in_field = true;
+-        s_next_field_ms = now + (FRAME_US / 1000);
+ 
+         /* The geometry engine walks the stream the game submitted last field,
+          * then the frame is drawn from the resulting polygon list, then the
+@@ -411,7 +443,7 @@ uint32_t model2recomp_field_sync(void)
+             if (parse)
+                 geo_parse();
+         }
+-        model2recomp_end_frame();
++        render_field(false);
+         /* MODEL2_POLYCOUNT=N reports how many polygons the geometry engine
+          * produced, every N fields. Zero means the game is not submitting a
+          * display list, which is a different problem from one that does not
+@@ -607,8 +639,14 @@ uint32_t model2recomp_field_sync(void)
+         if (quit) {
+             /* The guest is blocked in a busy-wait; there is no stack to unwind
+              * back to the host, so stop here. */
++            s_in_field = false;
+             model2recomp_shutdown();
++#ifdef MANX_NATIVE_HOST
++            extern _Noreturn void manx_native_guest_stopped(void);
++            manx_native_guest_stopped();
++#else
+             exit(0);
++#endif
+         }
+ 
+         videoctl_field_advance();
+diff --git a/src/platform_sdl.c b/src/platform_sdl.c
+index 44fce10..952bd06 100644
+--- a/src/platform_sdl.c
++++ b/src/platform_sdl.c
+@@ -6,6 +6,8 @@
+  */
+ 
+ #include "model2recomp/platform.h"
++#include "model2recomp/model2recomp.h"
++#include "model2recomp/field_clock.h"
+ 
+ #ifdef _MSC_VER
+ #pragma comment(lib, "SDL2.lib")
+@@ -24,11 +26,15 @@ static int s_width = 0;
+ static int s_height = 0;
+ 
+ static uint64_t s_frame_start = 0;
+-static const double FRAME_TIME_MS = 1000.0 / 57.5; /* Model 2 runs at ~57.5 Hz */
++static const double FRAME_TIME_MS = MODEL2_FIELD_US / 1000.0;
+ 
+ bool platform_init(const char *title, int width, int height, int scale)
+ {
+-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) < 0) {
++    bool use_sdl_audio = !model2recomp_has_pcm_sink();
++    Uint32 subsystems = SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER;
++    if (use_sdl_audio)
++        subsystems |= SDL_INIT_AUDIO;
++    if (SDL_Init(subsystems) < 0) {
+         fprintf(stderr, "[platform] SDL_Init failed: %s\n", SDL_GetError());
+         return false;
+     }
+@@ -115,7 +121,8 @@ bool platform_init(const char *title, int width, int height, int scale)
+     want.callback = NULL; /* Push mode */
+ 
+     SDL_AudioSpec have;
+-    s_audio_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
++    if (use_sdl_audio)
++        s_audio_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+     if (s_audio_dev > 0) {
+         SDL_PauseAudioDevice(s_audio_dev, 0);
+     }
+diff --git a/src/sound.c b/src/sound.c
+index e947469..4ed503e 100644
+--- a/src/sound.c
++++ b/src/sound.c
+@@ -1,15 +1,14 @@
+ /*
+- * Model 2 sound subsystem - stub implementation.
++ * Model 2 sound subsystem.
+  *
+- * TODO: Integrate a 68000 interpreter + MultiPCM/SCSP emulation.
+- * Candidates: Musashi (68000), MAME's multipcm.cpp / scsp.cpp
+- *
+- * For now, provides UART stubs so recompiled i960 code can run.
++ * The default build keeps the silent UART fallback for headless runs.
++ * MANX_LOCAL_SCSP selects an optional private Rev D sound board backend.
+  */
+ 
+ #include "model2recomp/sound.h"
+ #include "model2recomp/timer.h"
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ 
+ /* UART state (i8251) */
+@@ -22,18 +21,61 @@ static uint32_t s_sound_program_size = 0;
+ static uint8_t *s_sound_samples = NULL;
+ static uint32_t s_sound_samples_size = 0;
+ 
++#ifdef MANX_LOCAL_SCSP
++extern bool manx_scsp_start(const uint8_t *, uint32_t, const uint8_t *, uint32_t);
++extern void manx_scsp_stop(void);
++extern bool manx_scsp_write(uint8_t);
++extern bool manx_scsp_rx_ready(void);
++extern uint8_t manx_scsp_read(void);
++extern void manx_scsp_render(int16_t *, unsigned);
++#endif
++static bool s_scsp_active;
++
++bool sound_start_backend(void)
++{
++#ifdef MANX_LOCAL_SCSP
++    s_scsp_active = manx_scsp_start(s_sound_program, s_sound_program_size,
++                                   s_sound_samples, s_sound_samples_size);
++    if (!s_scsp_active)
++        fputs("[sound] Rev D SCSP ROM images are missing or incomplete\n", stderr);
++    else
++        puts("[sound] Rev D 68000/SCSP active");
++    return s_scsp_active;
++#else
++    return true;
++#endif
++}
++
++static void copy_rom(uint8_t **target, uint32_t *length, const uint8_t *source, uint32_t size)
++{
++    uint8_t *copy = source && size ? malloc(size) : NULL;
++    if (copy)
++        memcpy(copy, source, size);
++    free(*target);
++    *target = copy;
++    *length = copy ? size : 0;
++}
++
+ void sound_init(void)
+ {
++    s_scsp_active = false;
+     s_uart_data = 0;
+     s_uart_status = 0x05;
+-    printf("[sound] Initialized (stub)\n");
++    puts("[sound] UART initialized");
+ }
+ 
+ void sound_shutdown(void)
+ {
+-    /* Program and sample data are owned by the ROM loader */
++#ifdef MANX_LOCAL_SCSP
++    if (s_scsp_active)
++        manx_scsp_stop();
++#endif
++    s_scsp_active = false;
++    free(s_sound_program);
++    free(s_sound_samples);
+     s_sound_program = NULL;
+     s_sound_samples = NULL;
++    s_sound_program_size = s_sound_samples_size = 0;
+ }
+ 
+ void uart_write(uint32_t offset, uint8_t data)
+@@ -41,13 +83,13 @@ void uart_write(uint32_t offset, uint8_t data)
+     if (offset == 0) {
+         /* Data register - send byte to sound CPU */
+         s_uart_data = data;
+-        /* TODO: queue for 68000 sound CPU */
++#ifdef MANX_LOCAL_SCSP
++        if (s_scsp_active && !manx_scsp_write(data))
++            fputs("[sound] SCSP TX queue full\n", stderr);
++#endif
+ 
+-        /* The board raises the sound interrupt whenever the UART is ready to
+-         * transmit or has received a byte (model2_state::sound_ready_w). With
+-         * no 68000 to talk to, the transmitter is always ready, so sending a
+-         * command immediately makes it ready again. The game enables this
+-         * interrupt at boot and waits on it. */
++        /* Report transmitter readiness to the main board. The local backend
++         * clocks queued bytes into the SCSP at the MIDI serial rate. */
+         irq_raise(IRQ_SOUND);
+     } else {
+         /* Control/mode register */
+@@ -57,6 +99,13 @@ void uart_write(uint32_t offset, uint8_t data)
+ 
+ uint8_t uart_read(uint32_t offset)
+ {
++#ifdef MANX_LOCAL_SCSP
++    if (s_scsp_active) {
++        if (offset == 0)
++            return manx_scsp_read();
++        return s_uart_status | (manx_scsp_rx_ready() ? 0x02 : 0);
++    }
++#endif
+     if (offset == 0) {
+         /* Data register */
+         return s_uart_data;
+@@ -68,21 +117,26 @@ uint8_t uart_read(uint32_t offset)
+ 
+ void sound_load_program(const uint8_t *data, uint32_t size)
+ {
+-    s_sound_program = (uint8_t *)data;
+-    s_sound_program_size = size;
++    copy_rom(&s_sound_program, &s_sound_program_size, data, size);
+     printf("[sound] Loaded program (%u bytes)\n", size);
+ }
+ 
+ void sound_load_samples(const uint8_t *data, uint32_t size)
+ {
+-    s_sound_samples = (uint8_t *)data;
+-    s_sound_samples_size = size;
++    copy_rom(&s_sound_samples, &s_sound_samples_size, data, size);
+     printf("[sound] Loaded samples (%u bytes)\n", size);
+ }
+ 
+ void sound_generate_samples(int16_t *buffer, int num_samples)
+ {
+-    /* TODO: Run 68000 + MultiPCM/SCSP and generate real audio */
++#ifdef MANX_LOCAL_SCSP
++    if (s_scsp_active) {
++        manx_scsp_render(buffer, (unsigned)num_samples);
++        if (manx_scsp_rx_ready())
++            irq_raise(IRQ_SOUND);
++        return;
++    }
++#endif
+     memset(buffer, 0, num_samples * 2 * sizeof(int16_t)); /* Stereo silence */
+ }
+ 
+diff --git a/tests/headless/SDL.h b/tests/headless/SDL.h
+new file mode 100644
+index 0000000..dadc3e0
+--- /dev/null
++++ b/tests/headless/SDL.h
+@@ -0,0 +1,5 @@
++#pragma once
++#include <stdint.h>
++enum { SDL_SCANCODE_1, SDL_SCANCODE_2, SDL_SCANCODE_5,
++       SDL_SCANCODE_6, SDL_SCANCODE_9, SDL_SCANCODE_F2 };
++uint32_t SDL_GetTicks(void);
+diff --git a/tests/headless/link_manx.sh b/tests/headless/link_manx.sh
+new file mode 100755
+index 0000000..d79fecd
+--- /dev/null
++++ b/tests/headless/link_manx.sh
+@@ -0,0 +1,18 @@
++#!/bin/sh
++set -eu
++root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
++generated="${1:?Private generated source directory (absolute path)}"
++output="${2:?Private binary path (absolute path)}"
++cd "$root"
++set --
++audio_define=
++if test -n "${MANX_SCSP_ARCHIVE:-}"; then
++    test -f "$MANX_SCSP_ARCHIVE"
++    set -- "$MANX_SCSP_ARCHIVE" -lstdc++ -pthread
++    audio_define=-DMANX_LOCAL_SCSP
++fi
++cc $audio_define -std=c17 -O1 -DMANX_HEADLESS -Iinclude -Iports/manx_ios -Itests/headless \
++    tests/headless/platform.c examples/corpus/main.c src/model2recomp.c \
++    src/i960.c src/bus.c src/func_table.c src/video.c src/geometry.c src/copro.c \
++    src/sound.c src/io.c src/timer.c src/eeprom.c \
++    "$generated"/game_code_*.c "$generated/game_register.c" "$@" -lm -o "$output"
+diff --git a/tests/headless/platform.c b/tests/headless/platform.c
+new file mode 100644
+index 0000000..ed75e39
+--- /dev/null
++++ b/tests/headless/platform.c
+@@ -0,0 +1,150 @@
++#include "SDL.h"
++#include "model2recomp/platform.h"
++#include "model2recomp/model2recomp.h"
++#include "model2recomp/video.h"
++#include "model2recomp/io.h"
++#include <stdio.h>
++#include <inttypes.h>
++#include <stdlib.h>
++
++static unsigned fields;
++static bool drawn;
++static uint64_t pcm_frames, nonzero_left, nonzero_right, stereo_difference;
++static unsigned pcm_peak, pcm_first, pcm_last;
++static const char *pcm_raw_path;
++static FILE *pcm_raw;
++static bool input_pressed(char wanted);
++uint32_t SDL_GetTicks(void) { return 0; }
++bool platform_init(const char *title, int w, int h, int scale)
++{
++    (void)title;
++    (void)scale;
++    const char *first = getenv("MANX_PCM_FIRST_FIELD");
++    const char *last = getenv("MANX_PCM_LAST_FIELD");
++    pcm_first = first ? strtoul(first, NULL, 10) : 1;
++    pcm_last = last ? strtoul(last, NULL, 10) : UINT32_MAX;
++    pcm_raw_path = getenv("MANX_PCM_RAW");
++    if (pcm_raw_path && !(pcm_raw = fopen(pcm_raw_path, "wbx")))
++        return false;
++    const char *seed = getenv("MANX_EEPROM_SEED");
++    if (seed) {
++        uint8_t image[128];
++        FILE *file = fopen(seed, "rb");
++        if (!file)
++            return false;
++        bool exact = fread(image, 1, sizeof image, file) == sizeof image &&
++                     fgetc(file) == EOF && !ferror(file);
++        fclose(file);
++        if (!exact || !eeprom93c46_import(image, sizeof image))
++            return false;
++    }
++    sega5649_set_analog(0, 0);
++    sega5649_set_analog(1, 0);
++    sega5649_set_analog(2, 128);
++    return w == 496 && h == 384;
++}
++static void capture_eeprom(const char *path)
++{
++    uint8_t image[128];
++    if (!eeprom93c46_export(image, sizeof image)) {
++        fprintf(stderr, "[headless] EEPROM was busy at field %u\n", fields);
++        return;
++    }
++    FILE *file = fopen(path, "wbx");
++    if (!file) {
++        perror("[headless] EEPROM capture");
++        return;
++    }
++    size_t written = fwrite(image, 1, sizeof image, file);
++    if (fclose(file) || written != sizeof image)
++        fprintf(stderr, "[headless] EEPROM capture failed\n");
++}
++
++void platform_shutdown(void)
++{
++    fprintf(stderr, "[pcm] fields=%u..%u frames=%" PRIu64 " left_nonzero=%" PRIu64
++        " right_nonzero=%" PRIu64 " stereo_diff=%" PRIu64 " peak=%u\n",
++        pcm_first, pcm_last, pcm_frames, nonzero_left, nonzero_right, stereo_difference, pcm_peak);
++    if (pcm_raw && fclose(pcm_raw))
++        perror("[pcm] close");
++    pcm_raw = NULL;
++    const char *path = getenv("MANX_EEPROM_CAPTURE");
++    if (path)
++        capture_eeprom(path);
++}
++bool platform_poll_events(void) { return true; }
++void platform_present_frame(const uint8_t *pixels, int w, int h)
++{
++    (void)pixels; (void)w; (void)h;
++    ++fields;
++    sega5649_set_analog(0, input_pressed('A') ? 255 : 0);
++    sega5649_set_analog(1, input_pressed('B') ? 255 : 0);
++    bool left = input_pressed('L');
++    bool right = input_pressed('D');
++    sega5649_set_analog(2, left == right ? 128 : left ? 255 : 1);
++    const char *field = getenv("MANX_EEPROM_BEFORE_FIELD");
++    const char *baseline = getenv("MANX_EEPROM_BEFORE");
++    if (field && baseline && fields == strtoul(field, NULL, 10))
++        capture_eeprom(baseline);
++    const uint32_t *dest = geo_get_destmap();
++    if (dest && !drawn)
++        for (unsigned i = 0; i < 512 * 384; ++i)
++            if (dest[i] & 0xffffffu) {
++                fprintf(stderr, "[headless] first 3D output field %u\n", fields);
++                drawn = true;
++                break;
++            }
++}
++void platform_queue_audio(const int16_t *p, int frames)
++{
++    if (fields < pcm_first || fields > pcm_last)
++        return;
++    pcm_frames += frames;
++    for (int n = 0; n < frames; ++n) {
++        int left = p[n * 2], right = p[n * 2 + 1];
++        nonzero_left += left != 0;
++        nonzero_right += right != 0;
++        stereo_difference += left != right;
++        unsigned l = abs(left), r = abs(right);
++        if (l > pcm_peak) pcm_peak = l;
++        if (r > pcm_peak) pcm_peak = r;
++    }
++    if (pcm_raw && fwrite(p, 2 * sizeof(*p), frames, pcm_raw) != (size_t)frames) {
++        perror("[pcm] write");
++        fclose(pcm_raw);
++        pcm_raw = NULL;
++    }
++}
++void platform_frame_sync(void) {}
++bool platform_fast_mode(void) { return true; }
++void platform_get_mouse(int *x, int *y, bool *left, bool *right, bool *middle)
++{ *x = *y = 0; *left = *right = *middle = false; }
++static bool input_pressed(char wanted)
++{
++    const char *script = getenv("MANX_INPUT_SCRIPT");
++    while (script && *script) {
++        char kind;
++        unsigned start, end;
++        int next = 0;
++        if (sscanf(script, "%c:%u-%u%n", &kind, &start, &end, &next) != 3 || !next)
++            break;
++        if (kind == wanted && fields >= start && fields <= end)
++            return true;
++        script += next;
++        if (*script++ != ',')
++            break;
++    }
++    return false;
++}
++
++
++bool platform_key_pressed(int key)
++{
++    switch (key) {
++    case SDL_SCANCODE_F2: return input_pressed('T');
++    case SDL_SCANCODE_9: return input_pressed('S');
++    case SDL_SCANCODE_1: return input_pressed('R');
++    case SDL_SCANCODE_5: return input_pressed('C');
++    default: return false;
++    }
++}
+diff --git a/tests/headless/test_field_clock.c b/tests/headless/test_field_clock.c
+new file mode 100644
+index 0000000..9424bbc
+--- /dev/null
++++ b/tests/headless/test_field_clock.c
+@@ -0,0 +1,21 @@
++#include <assert.h>
++#include "model2recomp/field_clock.h"
++
++int main(void)
++{
++    Model2FieldClock clock = {0};
++    unsigned fields = 0;
++    uint64_t audio_frames = 0;
++    const uint32_t start = UINT32_MAX - 50000;
++    for (uint32_t time = 0; time <= 10000000; time += 1000)
++        if (model2_field_due(&clock, start + time)) {
++            ++fields;
++            unsigned samples = model2_field_pcm(&clock);
++            assert(samples == 766 || samples == 767);
++            audio_frames += samples;
++        }
++    assert(fields == 1 + 10000000 / MODEL2_FIELD_US);
++    assert(audio_frames == (uint64_t)fields * MODEL2_FIELD_US * MODEL2_PCM_RATE / 1000000);
++    assert(model2_field_due(&clock, start + 11000000));
++    assert(!model2_field_due(&clock, start + 11000000));
++}
+diff --git a/tests/headless/test_manx_io.c b/tests/headless/test_manx_io.c
+new file mode 100644
+index 0000000..0e5b6f4
+--- /dev/null
++++ b/tests/headless/test_manx_io.c
+@@ -0,0 +1,46 @@
++#define _POSIX_C_SOURCE 200809L
++#include <assert.h>
++#include <stdlib.h>
++#include "model2recomp/platform.h"
++#include "model2recomp/model2recomp.h"
++#include "model2recomp/bus.h"
++#include "model2recomp/io.h"
++
++int main(void)
++{
++    const uint32_t io = 0x01c00000;
++    assert(model2recomp_init("315-5649 lane test", 1, MODEL2A_CRX));
++    sega5649_set_analog(0, 200);
++    sega5649_set_analog(1, 180);
++    sega5649_set_analog(2, 128);
++    bus_write16(io + 0x1e, 0);
++    (void)bus_read16(io + 0x1c);   /* status lane must not consume ADC */
++    assert(bus_read16(io + 0x1e) == 200);
++    (void)bus_read8(io + 0x1f);    /* disconnected lane */
++    assert(bus_read8(io + 0x1e) == 180);
++    assert(bus_read16(io + 0x1e) == 128);
++
++    bus_write16(io + 2, 0x5a);   /* B latch */
++    io_set_input(0, 0x77);       /* distinct B input */
++    bus_write16(io, 0);          /* A only */
++    assert(bus_read16(io + 2) == 0x77);
++    bus_write16(io + 0x10, 0xfd); /* B output, reveal prior latch */
++    assert(bus_read16(io + 2) == 0x5a);
++    assert(setenv("MANX_INPUT_SCRIPT", "A:1-2,B:1-1,L:1-2,D:2-2", 1) == 0);
++    platform_present_frame(NULL, 496, 384);
++    bus_write16(io + 0x1e, 0);
++    assert(bus_read16(io + 0x1e) == 255);
++    assert(bus_read16(io + 0x1e) == 255);
++    assert(bus_read16(io + 0x1e) == 255);
++    platform_present_frame(NULL, 496, 384);
++    bus_write16(io + 0x1e, 0);
++    assert(bus_read16(io + 0x1e) == 255);
++    assert(bus_read16(io + 0x1e) == 0);
++    assert(bus_read16(io + 0x1e) == 128);
++    platform_present_frame(NULL, 496, 384);
++    bus_write16(io + 0x1e, 0);
++    assert(bus_read16(io + 0x1e) == 0);
++    assert(bus_read16(io + 0x1e) == 0);
++    assert(bus_read16(io + 0x1e) == 128);
++    model2recomp_shutdown();
++}
+diff --git a/tests/headless/test_manx_pcm.c b/tests/headless/test_manx_pcm.c
+new file mode 100644
+index 0000000..1db62b6
+--- /dev/null
++++ b/tests/headless/test_manx_pcm.c
+@@ -0,0 +1,48 @@
++#include "../../ports/manx_ios/audio/PcmQueue.h"
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++
++int main(int argc, char **argv)
++{
++    ManxPcmQueue queue = {.lock = PTHREAD_MUTEX_INITIALIZER};
++    int16_t input[1536] = {53, -21, 111, -445};
++    int16_t output[1536] = {31, -1};
++
++    if (argc > 1) {
++        FILE *pcm = fopen(argv[1], "rb");
++        assert(pcm);
++        bool nonzero = false;
++        while (fread(input, sizeof(input), 1, pcm) == 1) {
++            for (unsigned i = 0; i < sizeof input / sizeof input[0]; ++i)
++                nonzero |= input[i] != 0;
++            if (nonzero)
++                break;
++        }
++        fclose(pcm);
++        assert(nonzero);
++    }
++    assert(manx_pcm_push(&queue, input, 768) == 0);
++    manx_pcm_set_active(&queue, true);
++    assert(manx_pcm_push(&queue, input, 768) == 768);
++    assert(manx_pcm_pull(&queue, output, 512) == 512);
++    assert(memcmp(input, output, 1024 * sizeof(int16_t)) == 0);
++
++    manx_pcm_set_active(&queue, false);
++    manx_pcm_set_active(&queue, false);
++    assert(manx_pcm_push(&queue, input, 768) == 0);
++    assert(manx_pcm_pull(&queue, output, 512) == 0);
++    for (unsigned i = 0; i < 1024; ++i)
++        assert(!output[i]);
++
++    manx_pcm_set_active(&queue, true);
++    assert(manx_pcm_pull(&queue, output, 512) == 0);
++    assert(manx_pcm_push(&queue, input, 768) == 768);
++    manx_pcm_set_active(&queue, true); /* duplicate activation preserves new PCM */
++    assert(pthread_mutex_lock(&queue.lock) == 0);
++    assert(manx_pcm_pull(&queue, output, 128) == 0);
++    assert(pthread_mutex_unlock(&queue.lock) == 0);
++    assert(manx_pcm_pull(&queue, output, 768) == 768);
++    assert(memcmp(input, output, sizeof input) == 0);
++    assert(pthread_mutex_destroy(&queue.lock) == 0);
++}
+diff --git a/tests/headless/test_native_host.c b/tests/headless/test_native_host.c
+new file mode 100644
+index 0000000..b89714b
+--- /dev/null
++++ b/tests/headless/test_native_host.c
+@@ -0,0 +1,38 @@
++#define _POSIX_C_SOURCE 200809L
++#include "NativePlatform.h"
++#include <assert.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <time.h>
++
++static uint8_t pixels[ManxFrameBytes];
++static void *board(void *path)
++{
++    static int result;
++    result = manx_host_run(path);
++    return &result;
++}
++static void wait_short(void) { nanosleep(&(struct timespec){0, 10000000}, NULL); }
++
++int main(int argc, char **argv)
++{
++    assert(argc == 2);
++    pthread_t worker;
++    assert(pthread_create(&worker, NULL, board, argv[1]) == 0);
++    wait_short();
++    assert(!manx_host_copy_frame(pixels));
++    manx_host_set_active(true);
++    for (unsigned attempt = 0; attempt < 300 && !manx_host_copy_frame(pixels); ++attempt)
++        wait_short();
++    assert(manx_host_copy_frame(pixels));
++    manx_host_set_input((ManxInput){.gas = 200, .brake = 180, .steering = 122});
++    manx_host_set_active(false);
++    wait_short();
++    manx_host_set_active(true);
++    wait_short();
++    manx_host_request_stop();
++    void *result = NULL;
++    assert(pthread_join(worker, &result) == 0);
++    assert(*(int *)result == 0);
++    puts("Native host boot, frame mailbox, pause/resume and worker-only shutdown passed");
++}
+diff --git a/tools/i960_lifter.py b/tools/i960_lifter.py
+index c2cc9a3..2638c4f 100644
+--- a/tools/i960_lifter.py
++++ b/tools/i960_lifter.py
+@@ -356,7 +356,7 @@ class I960Lifter:
+                 lines.append(f'i960_do_ret(); /* ret */')
+                 lines.append(f'return;')
+             elif opcode == 0x0B:  # bal (branch and link)
+-                lines.append(f'I960_G(14) = g_bal_link = 0x{addr+4:08X}; /* bal 0x{target:08X} */')
++                lines.append(f'I960_G(14) = 0x{addr+4:08X}; /* bal 0x{target:08X} */')
+                 lines.append(f'goto L_{target:08X}; /* bal */')
+             elif opcode == 0x10:  # bno
+                 lines.append(f'/* bno 0x{target:08X} - branch if unordered (NaN) */')
+@@ -939,7 +939,7 @@ def interrupt_handlers(data, max_size, data_rom=None):
+     return handlers
+ 
+ 
+-def discover_functions(data, max_size, data_rom=None, hints=None):
++def discover_functions(data, max_size, data_rom=None, hints=None, labels=None):
+     """Find all function entry points.
+ 
+     ``hints`` are addresses a previous *run* of the game proved it jumps to -
+@@ -1081,6 +1081,14 @@ def discover_functions(data, max_size, data_rom=None, hints=None):
+     # and, below, put it back if sifting drops it.
+     hinted = {a for a in (hints or ()) if a < max_size}
+     candidates |= hinted
++    local_labels = set(labels or ())
++    if local_labels & (calls | hinted):
++        raise ValueError("A local label is also a known call entry")
++    if any(addr < 0 or addr >= max_size or addr % 4 for addr in local_labels):
++        raise ValueError("A local label is outside aligned program code")
++    # A jump-table heuristic can mistakenly treat a local loop label as an
++    # entry point. Keep confirmed loop labels together with their function.
++    candidates -= local_labels
+ 
+     # Where the entry points came from, and whether the restoration below is
+     # settling or running away. I960_DISCOVERY_STATS=1 prints both.
+@@ -1149,7 +1157,7 @@ def discover_functions(data, max_size, data_rom=None, hints=None):
+     # holds. A dispatch that misses unwinds to the caller and the frame the
+     # function allocated is never given back.
+     for _round in range(8):
+-        restored = {t for src, t in branch_edges if owner(src) != owner(t)}
++        restored = {t for src, t in branch_edges if owner(src) != owner(t)} - local_labels
+         if restored <= candidates:
+             break
+         candidates |= restored
+@@ -1212,6 +1220,7 @@ def main():
+         print("  vcop_code_NNN.c and vcop_register_all(), and includes \"vcop/functions.h\".")
+         print("  --hints FILE reads 'entry <hex>' lines: addresses a previous run")
+         print("  of the game was seen jumping to, which static analysis missed.")
++        print("  'label <hex>' suppresses a false function entry at a local label.")
+         sys.exit(1)
+ 
+     prog_path = sys.argv[1]
+@@ -1219,6 +1228,7 @@ def main():
+     prefix = sys.argv[3]
+ 
+     hints = []
++    labels = []
+     if "--hints" in sys.argv:
+         hint_path = sys.argv[sys.argv.index("--hints") + 1]
+         if os.path.exists(hint_path):
+@@ -1227,7 +1237,9 @@ def main():
+                     line = line.split("#")[0].split()
+                     if len(line) == 2 and line[0] == "entry":
+                         hints.append(int(line[1], 16))
+-        print(f"Hints: {len(hints)} entry point(s) from {hint_path}")
++                    elif len(line) == 2 and line[0] == "label":
++                        labels.append(int(line[1], 16))
++        print(f"Hints: {len(hints)} entries and {len(labels)} local labels from {hint_path}")
+     guard = prefix.upper()
+     os.makedirs(output_dir, exist_ok=True)
+     # Stale output from a run that produced more files is still globbed by
+@@ -1266,7 +1278,7 @@ def main():
+ 
+     # Discover functions
+     print('Discovering functions...')
+-    func_addrs = discover_functions(data, prog_end, data_rom, hints)
++    func_addrs = discover_functions(data, prog_end, data_rom, hints, labels)
+     # Add entry point
+     if ip not in func_addrs:
+         func_addrs.append(ip)
