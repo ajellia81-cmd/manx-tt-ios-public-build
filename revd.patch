@@ -1209,10 +1209,10 @@ index 0000000..dadc3e0
 +uint32_t SDL_GetTicks(void);
 diff --git a/ports/manx_ios/native/build_iphoneos.sh b/ports/manx_ios/native/build_iphoneos.sh
 new file mode 100755
-index 0000000..90e9d30
+index 0000000..f311bd9
 --- /dev/null
 +++ b/ports/manx_ios/native/build_iphoneos.sh
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,117 @@
 +#!/bin/sh
 +set -eu
 +# Run inside a private directory on a previously authorized macOS host.
@@ -1251,7 +1251,32 @@ index 0000000..90e9d30
 +# ARC applies only to Objective-C translation units.
 +iphone_clang -O2 -fobjc-arc -I"$root/include" -I"$here/../audio" -c "$here/NativeMain.m" -o "$output/NativeMain.o"
 +iphone_clang -O2 -fobjc-arc -I"$root/include" -I"$here/../audio" -c "$here/../audio/ManxAudioOutput.m" -o "$output/ManxAudioOutput.o"
-+iphone_clang -std=gnu17 -O2 -DMANX_NATIVE_HOST -DMANX_LOCAL_SCSP     -I"$root/include" -I"$root/ports/manx_ios" -I"$here" -I"$here/../audio"     "$output/NativeMain.o" "$here/NativePlatform.c"     "$output/ManxAudioOutput.o" "$here/../audio/PcmQueue.c" "$output/corpus.o"     "$root/src/model2recomp.c" "$root/src/i960.c" "$root/src/bus.c" "$root/src/func_table.c"     "$root/src/video.c" "$root/src/geometry.c" "$root/src/copro.c" "$root/src/sound.c"     "$root/src/io.c" "$root/src/timer.c" "$root/src/eeprom.c"     "$generated"/game_code_*.c "$generated/game_register.c" "$scsp"     -framework Foundation -framework UIKit -framework CoreGraphics -framework Metal -framework MetalKit     -framework CoreMotion -framework GameController -framework AudioToolbox     -framework AVFoundation -lc++ -o "$app/ManxTT"
++object_dir="$output/c-objects"
++mkdir -m 700 "$object_dir"
++compile_c() {
++    unit=$1
++    input=$2
++    object=$3
++    printf 'MANX_PUBLIC_STAGE_%s\n' "$unit" >&2
++    iphone_clang -std=gnu17 -O2 -DMANX_NATIVE_HOST -DMANX_LOCAL_SCSP \
++        -I"$root/include" -I"$root/ports/manx_ios" -I"$here" -I"$here/../audio" \
++        -c "$input" -o "$object"
++}
++compile_c PcmQueue "$here/../audio/PcmQueue.c" "$object_dir/PcmQueue.o"
++compile_c NativePlatform "$here/NativePlatform.c" "$object_dir/NativePlatform.o"
++for unit in model2recomp i960 bus func_table video geometry copro sound io timer eeprom; do
++    compile_c "$unit" "$root/src/$unit.c" "$object_dir/$unit.o"
++done
++for input in "$generated"/game_code_*.c "$generated/game_register.c"; do
++    unit=${input##*/}
++    compile_c Generated "$input" "$object_dir/${unit%.c}.o"
++done
++printf 'MANX_PUBLIC_STAGE_FinalLink\n' >&2
++iphone_clang "$output/NativeMain.o" "$output/ManxAudioOutput.o" "$output/corpus.o" \
++    "$object_dir"/*.o "$scsp" \
++    -framework Foundation -framework UIKit -framework CoreGraphics -framework Metal -framework MetalKit \
++    -framework CoreMotion -framework GameController -framework AudioToolbox \
++    -framework AVFoundation -lc++ -o "$app/ManxTT"
 +
 +fi
 +
