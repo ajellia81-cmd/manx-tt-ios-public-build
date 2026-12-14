@@ -16,6 +16,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   build:
+    if: github.repository == 'ajellia81-cmd/manx-tt-ios-public-build' && github.event.repository.private == false && github.ref == 'refs/heads/dot/ios-device-followup-dec14' && github.run_attempt == 1
     runs-on: macos-15
     timeout-minutes: 30
     defaults:
@@ -36,6 +37,11 @@ jobs:
           git -C source checkout -q --detach 25515ef77dacfcfe728d0b5391c5d63717538e28
           git -C source apply --check ../config/revd.patch
           git -C source apply ../config/revd.patch
+          git -C source apply --check ../config/device-followup.patch
+          git -C source apply ../config/device-followup.patch
+          (cd source && cc -std=c17 -Wall -Wextra -Werror tests/headless/test_manx_input_policy.c -lm -o "$work/test-manx-input-policy")
+          "$work/test-manx-input-policy"
+          (cd source && python3 tests/headless/test_manx_twin_audio.py)
           git clone -q --filter=blob:none https://github.com/trzy/Supermodel.git sound
           git -C sound checkout -q --detach a1e8fba21f6c28829a10e1bf734c315a7f9bc968
       - name: Check private delivery access before compiling

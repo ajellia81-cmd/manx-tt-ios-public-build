@@ -1,0 +1,610 @@
+--- a/include/model2recomp/copro.h
++++ b/include/model2recomp/copro.h
+@@ -30,6 +30,11 @@
+  * ones. Call before use. */
+ void copro_set_variant(model2_variant_t variant);
+ 
++/* Opt in for boards whose TGP writes geometry directly into shared RAM,
++ * without the i960 waiting for FIFO output. Set on the game worker only. */
++void copro_set_shared_geometry_sync(bool enabled);
++void copro_sync_shared_geometry(void);
++
+ /* i960-side ports */
+ void     copro_ctl_write(uint32_t data);     /* 0x00980000: upload gate / boot */
+ uint32_t copro_ctl_read(void);
+--- a/src/copro.c
++++ b/src/copro.c
+@@ -82,6 +82,12 @@
+  * first place can spin. Accept the upload, execute nothing, and let the game
+  * find an empty FIFO, which is at least a state the hardware can be in. */
+ static bool s_have_mb86233 = true;
++static bool s_shared_geometry_sync;
++
++void copro_set_shared_geometry_sync(bool enabled)
++{
++    s_shared_geometry_sync = enabled;
++}
+ 
+ void copro_set_variant(model2_variant_t v)
+ {
+@@ -923,6 +929,11 @@
+     if (s_icount <= 0) fprintf(stderr, "[copro] budget exhausted at pc=%04X\n", s_ppc);
+ }
+ 
++void copro_sync_shared_geometry(void)
++{
++    if (s_shared_geometry_sync && s_have_mb86233) copro_pump();
++}
++
+ /* ---- i960-facing ports ---- */
+ 
+ void copro_load_data(const uint8_t *data, uint32_t size)
+@@ -972,6 +983,9 @@
+ {
+     uint32_t a = (offset >> 2) & 0xFF;
+     fifo_push(s_in, &s_in_head, s_in_tail, (data & 0x800FFFFF) | (a << 23));
++    /* The TGP can write geometry asynchronously without an output FIFO read.
++     * After posting input, let it work up to its next empty-input stall. */
++    copro_sync_shared_geometry();
+ }
+ 
+ void copro_fifo_write(uint32_t data)
+@@ -983,6 +997,7 @@
+         return;
+     }
+     fifo_push(s_in, &s_in_head, s_in_tail, data);
++    copro_sync_shared_geometry();
+ }
+ 
+ uint32_t copro_fifo_read(void)
+--- a/src/model2recomp.c
++++ b/src/model2recomp.c
+@@ -440,8 +440,10 @@
+                               : ((videoctl_read() & 1) == 0
+                                  || (s_fields_done & 1) == 0);
+             if (gate) (void)0; else (void)geo_take_list_ready();
+-            if (parse)
++            if (parse) {
++                copro_sync_shared_geometry();
+                 geo_parse();
++            }
+         }
+         render_field(false);
+         /* MODEL2_POLYCOUNT=N reports how many polygons the geometry engine
+--- a/ports/manx_ios/native/NativePlatform.c
++++ b/ports/manx_ios/native/NativePlatform.c
+@@ -2,6 +2,7 @@
+ #include "NativePlatform.h"
+ #include "SDL.h"
+ #include "model2recomp/io.h"
++#include "model2recomp/copro.h"
+ #include "model2recomp/platform.h"
+ #include <pthread.h>
+ #include <setjmp.h>
+@@ -145,10 +146,17 @@
+         pthread_cond_wait(&wake, &lock);
+     bool allowed = !stopped;
+     pthread_mutex_unlock(&lock);
+-    if (!allowed || setjmp(guestExit))
++    if (!allowed)
+         return 0;
++    if (setjmp(guestExit)) {
++        copro_set_shared_geometry_sync(false);
++        return 0;
++    }
+ 
+     romDirectory = rom_path;
+     char *arguments[] = {"manx", (char *)rom_path, "Rev D Twin", "1", NULL};
+-    return manx_corpus_main(4, arguments);
++    copro_set_shared_geometry_sync(true);
++    int status = manx_corpus_main(4, arguments);
++    copro_set_shared_geometry_sync(false);
++    return status;
+ }
+--- /dev/null
++++ b/ports/manx_ios/native/ManxInputPolicy.h
+@@ -0,0 +1,26 @@
++#ifndef MANX_INPUT_POLICY_H
++#define MANX_INPUT_POLICY_H
++#include <math.h>
++#include <stdint.h>
++
++static inline double manx_clamp_axis(double value)
++{
++    if (!isfinite(value)) return 0;
++    return fmax(-1.0, fmin(1.0, value));
++}
++
++/* Explicit touch/D-pad input wins, then an intentionally moved stick.
++ * Let tilt drive only while those inputs are idle, including while choosing a course. */
++static inline double manx_choose_lean(int discrete, double stick, double tilt, int tilt_available)
++{
++    if (discrete) return discrete < 0 ? -1.0 : 1.0;
++    stick = manx_clamp_axis(stick);
++    if (fabs(stick) >= 0.15 || !tilt_available) return stick;
++    return manx_clamp_axis(tilt);
++}
++static inline uint8_t manx_bank_byte(double lean)
++{
++    lean = manx_clamp_axis(lean);
++    return (uint8_t)lround(128.0 - 127.0 * lean);
++}
++#endif
+--- a/ports/manx_ios/native/NativeMain.m
++++ b/ports/manx_ios/native/NativeMain.m
+@@ -5,6 +5,7 @@
+ #import <math.h>
+ #import "NativePlatform.h"
+ #import "ManxAudioOutput.h"
++#import "ManxInputPolicy.h"
+ 
+ @interface ManxController : UIViewController <MTKViewDelegate>
+ @end
+@@ -12,13 +13,17 @@
+ @implementation ManxController {
+     id<MTLCommandQueue> _commands;
+     id<MTLRenderPipelineState> _pipeline;
++    id<MTLTexture> _frameTexture;
++    id<MTLCommandBuffer> _frameInFlight;
+     ManxAudioOutput *_audio;
+     NSMutableData *_bytes;
+     UIStackView *_touch;
++    UIButton *_settingsButton;
+     CMMotionManager *_motion;
+     double _neutral;
+     NSInteger _orientation;
+-    BOOL _centered, _motionEnabled;
++    BOOL _centered, _motionEnabled, _guideWasPressed;
++    BOOL _foreground, _settingsOpen, _smoothDisplay;
+     unsigned _held;
+ }
+ 
+@@ -39,34 +44,46 @@
+     _bytes = [NSMutableData dataWithLength:ManxFrameBytes];
+     _motion = [CMMotionManager new];
+     _motion.deviceMotionUpdateInterval = 0.01;
+-    _motionEnabled = YES;
++    NSUserDefaults *settings = NSUserDefaults.standardUserDefaults;
++    [settings registerDefaults:@{@"manx.motion": @YES, @"manx.smoothDisplay": @NO}];
++    _motionEnabled = [settings boolForKey:@"manx.motion"];
++    _smoothDisplay = [settings boolForKey:@"manx.smoothDisplay"];
++    MTLTextureDescriptor *texture = [MTLTextureDescriptor
++        texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:ManxWidth height:ManxHeight mipmapped:NO];
++    texture.storageMode = MTLStorageModeShared;
++    texture.usage = MTLTextureUsageShaderRead;
++    _frameTexture = [view.device newTextureWithDescriptor:texture];
+     self.view = view;
+     _touch = [UIStackView new];
+     _touch.spacing = 10;
+     _touch.distribution = UIStackViewDistributionFillEqually;
+     _touch.translatesAutoresizingMaskIntoConstraints = NO;
+-    NSArray *titles = @[@"◀", @"▶", @"브레이크", @"가속", @"코인", @"시작", @"모션"];
++    NSArray *titles = @[@"◀", @"▶", @"브레이크", @"가속", @"코인", @"시작"];
+     for (NSUInteger i = 0; i < titles.count; ++i) {
+         UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+         button.tag = 1 << i;
+         button.configuration = [UIButtonConfiguration tintedButtonConfiguration];
+         [button setTitle:titles[i] forState:UIControlStateNormal];
+-        if (i == 6) {
+-            [button addTarget:self action:@selector(toggleMotion) forControlEvents:UIControlEventTouchUpInside];
+-        } else {
+-            [button addTarget:self action:@selector(down:) forControlEvents:UIControlEventTouchDown];
+-            [button addTarget:self action:@selector(up:) forControlEvents:UIControlEventTouchUpInside |
+-                UIControlEventTouchUpOutside | UIControlEventTouchCancel | UIControlEventTouchDragExit];
+-        }
++        [button addTarget:self action:@selector(down:) forControlEvents:UIControlEventTouchDown];
++        [button addTarget:self action:@selector(up:) forControlEvents:UIControlEventTouchUpInside |
++            UIControlEventTouchUpOutside | UIControlEventTouchCancel | UIControlEventTouchDragExit];
+         [_touch addArrangedSubview:button];
+     }
+     [view addSubview:_touch];
++    _settingsButton = [UIButton buttonWithType:UIButtonTypeSystem];
++    _settingsButton.configuration = [UIButtonConfiguration tintedButtonConfiguration];
++    [_settingsButton setTitle:@"설정" forState:UIControlStateNormal];
++    [_settingsButton addTarget:self action:@selector(openSettings) forControlEvents:UIControlEventTouchUpInside];
++    _settingsButton.translatesAutoresizingMaskIntoConstraints = NO;
++    [view addSubview:_settingsButton];
+     UILayoutGuide *safe = view.safeAreaLayoutGuide;
+     [NSLayoutConstraint activateConstraints:@[
+         [_touch.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:12],
+         [_touch.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12],
+         [_touch.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12],
+-        [_touch.heightAnchor constraintEqualToConstant:52]
++        [_touch.heightAnchor constraintEqualToConstant:52],
++        [_settingsButton.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8],
++        [_settingsButton.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-8]
+     ]];
+ }
+ 
+@@ -99,24 +116,66 @@
+ 
+ - (void)down:(UIButton *)sender { _held |= (unsigned)sender.tag; }
+ - (void)up:(UIButton *)sender { _held &= ~(unsigned)sender.tag; }
+-- (void)toggleMotion {
+-    _motionEnabled = !_motionEnabled;
++- (void)syncMotion {
++    if (_foreground && !_settingsOpen && _motionEnabled && _motion.deviceMotionAvailable)
++        [_motion startDeviceMotionUpdates];
++    else
++        [_motion stopDeviceMotionUpdates];
++}
++- (void)closeSettings {
++    _settingsOpen = NO;
++    _held = 0;
+     _centered = NO;
+-    if (_motionEnabled) [_motion startDeviceMotionUpdates];
+-    else [_motion stopDeviceMotionUpdates];
++    [self syncMotion];
++    manx_host_set_active(_foreground);
++}
++- (void)openSettings {
++    if (_settingsOpen || !_foreground || self.presentedViewController || !self.view.window) return;
++    _settingsOpen = YES;
++    _held = 0;
++    manx_host_set_input((ManxInput){.steering = 128});
++    manx_host_set_active(false);
++    [self syncMotion];
++    UIAlertController *menu = [UIAlertController alertControllerWithTitle:@"리컴프 설정"
++        message:@"기울기 조향 · 방향키/왼쪽 스틱 우선 · R2 가속 / L2 브레이크 · Start 또는 A 확정"
++        preferredStyle:UIAlertControllerStyleAlert];
++    typeof(self) __weak weakSelf = self;
++    [menu addAction:[UIAlertAction actionWithTitle:(_motionEnabled ? @"기울기 조향 끄기" : @"기울기 조향 켜기")
++        style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
++        typeof(self) owner = weakSelf;
++        if (!owner) return;
++        owner->_motionEnabled = !owner->_motionEnabled;
++        [NSUserDefaults.standardUserDefaults setBool:owner->_motionEnabled forKey:@"manx.motion"];
++        [owner closeSettings];
++    }]];
++    [menu addAction:[UIAlertAction actionWithTitle:@"기울기 중심 다시 맞추기" style:UIAlertActionStyleDefault
++        handler:^(__unused UIAlertAction *action) { [weakSelf closeSettings]; }]];
++    [menu addAction:[UIAlertAction actionWithTitle:(_smoothDisplay ? @"선명한 픽셀로 표시" : @"부드럽게 확대")
++        style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
++        typeof(self) owner = weakSelf;
++        if (!owner) return;
++        owner->_smoothDisplay = !owner->_smoothDisplay;
++        [NSUserDefaults.standardUserDefaults setBool:owner->_smoothDisplay forKey:@"manx.smoothDisplay"];
++        [owner closeSettings];
++    }]];
++    [menu addAction:[UIAlertAction actionWithTitle:@"계속" style:UIAlertActionStyleCancel
++        handler:^(__unused UIAlertAction *action) { [weakSelf closeSettings]; }]];
++    [self presentViewController:menu animated:YES completion:nil];
+ }
+ - (void)appDidBecomeActive:(NSNotification *)note { (void)note; [self resume]; }
+ - (void)appWillResignActive:(NSNotification *)note { (void)note; [self pause]; }
+ - (void)resume {
++    _foreground = YES;
+     _centered = NO;
+-    if (_motionEnabled) [_motion startDeviceMotionUpdates];
+-    manx_host_set_active(true);
++    [self syncMotion];
++    manx_host_set_active(!_settingsOpen);
+     ((MTKView *)self.view).paused = NO;
+ }
+ - (void)pause {
++    _foreground = NO;
+     _held = 0;
+     manx_host_set_active(false);
+-    [_motion stopDeviceMotionUpdates];
++    [self syncMotion];
+     ((MTKView *)self.view).paused = YES;
+ }
+ 
+@@ -126,7 +185,16 @@
+         if ((pad = controller.extendedGamepad)) break;
+     if (_touch.hidden != (pad != nil)) _held = 0;
+     _touch.hidden = pad != nil;
+-    double lean = pad ? pad.leftThumbstick.xAxis.value : !!(_held & 2) - !!(_held & 1);
++    /* Keep the settings button reachable even on pads which reserve Home for iOS. */
++    BOOL guide = pad.buttonHome.isPressed;
++    if (guide && !_guideWasPressed && !_settingsOpen) [self openSettings];
++    _guideWasPressed = guide;
++    if (!_foreground || _settingsOpen) return;
++    int discrete = pad ? ((int)pad.dpad.right.isPressed - (int)pad.dpad.left.isPressed)
++                       : (!!(_held & 2) - !!(_held & 1));
++    double stick = pad ? pad.leftThumbstick.xAxis.value : 0;
++    double tilt = 0;
++    BOOL haveTilt = NO;
+     CMDeviceMotion *sample = _motion.deviceMotion;
+     UIInterfaceOrientation orientation = self.view.window.windowScene.interfaceOrientation;
+     if (orientation != _orientation) {
+@@ -139,14 +207,16 @@
+         double angle = atan2(sign * sample.gravity.y, sign * sample.gravity.x);
+         if (!_centered) { _neutral = angle; _centered = YES; }
+         double delta = remainder(angle - _neutral, 2 * M_PI) * 180 / M_PI;
+-        lean = copysign(fmin(1, fmax(0, fabs(delta) - 1.5) / 13.5), delta);
+-    }
++        tilt = copysign(fmin(1, fmax(0, fabs(delta) - 1.5) / 13.5), delta);
++        haveTilt = YES;
++    }
++    const double lean = manx_choose_lean(discrete, stick, tilt, haveTilt);
+     ManxInput input = {
+         .gas = pad ? lround(255 * pad.rightTrigger.value) : (_held & 8 ? 255 : 0),
+         .brake = pad ? lround(255 * pad.leftTrigger.value) : (_held & 4 ? 255 : 0),
+-        .steering = 128 - (int)(127 * fmax(-1, fmin(1, lean))),
++        .steering = manx_bank_byte(lean),
+         .coin = pad ? pad.buttonOptions.isPressed : !!(_held & 16),
+-        .start = pad ? pad.buttonMenu.isPressed : !!(_held & 32)
++        .start = pad ? (pad.buttonMenu.isPressed || pad.buttonA.isPressed) : !!(_held & 32)
+     };
+     manx_host_set_input(input);
+ }
+@@ -159,14 +229,8 @@
+     id<CAMetalDrawable> drawable = view.currentDrawable;
+     if (!pass || !drawable)
+         return;
+-    MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+-        width:ManxWidth height:ManxHeight mipmapped:NO];
+-    descriptor.storageMode = MTLStorageModeShared;
+-    descriptor.usage = MTLTextureUsageShaderRead;
+-    id<MTLTexture> texture = [view.device newTextureWithDescriptor:descriptor];
+-    if (!texture)
+-        return;
+-    [texture replaceRegion:MTLRegionMake2D(0, 0, ManxWidth, ManxHeight) mipmapLevel:0
++    if (!_frameTexture || (_frameInFlight && _frameInFlight.status < MTLCommandBufferStatusCompleted)) return;
++    [_frameTexture replaceRegion:MTLRegionMake2D(0, 0, ManxWidth, ManxHeight) mipmapLevel:0
+                   withBytes:_bytes.bytes bytesPerRow:ManxWidth * 4];
+     id<MTLCommandBuffer> commands = [_commands commandBuffer];
+     id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+@@ -175,10 +239,13 @@
+     [encoder setViewport:(MTLViewport){(size.width - ManxWidth * scale) / 2,
+         (size.height - ManxHeight * scale) / 2, ManxWidth * scale, ManxHeight * scale, 0, 1}];
+     [encoder setRenderPipelineState:_pipeline];
+-    [encoder setFragmentTexture:texture atIndex:0];
++    [encoder setFragmentTexture:_frameTexture atIndex:0];
++    const uint32_t smooth = _smoothDisplay ? 1 : 0;
++    [encoder setFragmentBytes:&smooth length:sizeof smooth atIndex:0];
+     [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+     [encoder endEncoding];
+     [commands presentDrawable:drawable];
++    _frameInFlight = commands;
+     [commands commit];
+ }
+ - (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size { (void)view; (void)size; }
+--- a/ports/manx_ios/native/NativeShaders.metal
++++ b/ports/manx_ios/native/NativeShaders.metal
+@@ -12,8 +12,10 @@
+     return {float4(p * 2 - 1, 0, 1), float2(p.x, 1 - p.y)};
+ }
+ 
+-fragment float4 manxFragment(Vertex in [[stage_in]], texture2d<float> frame [[texture(0)]])
++fragment float4 manxFragment(Vertex in [[stage_in]], texture2d<float> frame [[texture(0)]],
++                             constant uint& smooth [[buffer(0)]])
+ {
+     constexpr sampler nearest(coord::normalized, filter::nearest, address::clamp_to_edge);
+-    return frame.sample(nearest, in.uv);
++    constexpr sampler linear(coord::normalized, filter::linear, address::clamp_to_edge);
++    return smooth ? frame.sample(linear, in.uv) : frame.sample(nearest, in.uv);
+ }
+--- a/ports/manx_ios/native/build_iphoneos.sh
++++ b/ports/manx_ios/native/build_iphoneos.sh
+@@ -69,7 +69,7 @@
+     plistlib.dump(dict(
+         CFBundleIdentifier="org.model2revdtwin.manxtt", CFBundleExecutable="ManxTT",
+         CFBundleDisplayName=sys.argv[2], CFBundlePackageType="APPL",
+-        CFBundleVersion="1", CFBundleShortVersionString="0.1",
++        CFBundleVersion="2", CFBundleShortVersionString="0.2",
+         LSRequiresIPhoneOS=True, MinimumOSVersion="16.0", UIDeviceFamily=[1, 2],
+         UISupportedInterfaceOrientations=["UIInterfaceOrientationLandscapeLeft",
+                                           "UIInterfaceOrientationLandscapeRight"],
+--- a/ports/manx_ios/native/README.md
++++ b/ports/manx_ios/native/README.md
+@@ -20,3 +20,22 @@
+ The local Linux test links real Rev D code and SCSP, boots the board and
+ exercises the native host frame mailbox plus pause, resume and a
+ worker-only stop. It does not run UIKit or AudioQueue on Linux.
++
++### Course previews, native settings and headless verification
++
++Rev D's course-select sequence posts work to the Model 2A TGP and consumes
++its display-list words through shared RAM. The former output-read-only
++scheduler could leave the list corrupted even while the race's ordinary 3D
++path rendered. The Manx worker opts into servicing the TGP at FIFO input
++submission and before parsing a new geometry list. This remains bounded by
++the core's existing instruction budget and changes neither cabinet inputs nor
++the guest game program.
++
++In the built app, Guide/Home opens settings when GameController delivers that
++button, with the onscreen 설정 button always available as a fallback. To compare
++the timing behavior privately without rebuilding iOS, run the existing headless
++recipe with the same saved Rev D input/EEPROM and the course selection sequence,
++setting `MANX_COURSE_SYNC=1` only on the corrected run. Compare `MODEL2_POLYCOUNT=50`
++and course screenshots before attempting either race. Original 496×384
++rendering and aspect are retained. The optional smooth filter changes scaling
++only, not internal renderer resolution or the game's field of view.
+--- a/ports/manx_ios/audio/README.md
++++ b/ports/manx_ios/audio/README.md
+@@ -41,3 +41,21 @@
+ when the application resigns activity or audio is interrupted. Foreground
+ return opens a new output queue. UIKit, AVFoundation and AudioToolbox
+ integration still requires an authorized iPhoneOS link and device check.
++
++## Twin sound pair for Rev D game board
++
++The original iPhone package used the DX sound ROM pair with the Twin EEPROM.
++Stage **only** the matching Twin audio program and first Twin sample chip from
++authorized local dumps; keep the verified Rev D game program and other data
++unchanged. In MAME's Model 2 definitions the common final three samples match
++across DX and Twin; the different chips are `epr-18826.30` and `mpr-18827.31`.
++
++```sh
++python3 ports/manx_ios/audio/prepare_twin_audio.py   "$private/verified-revd-roms" "$private/authorized-twin-sound.zip" "$private/twin-audio"
++```
++
++Keep the existing approved ROM input intact. Copy just the two normalized
++outputs into a **new** private staging copy before packaging. The Twin sound
++pair on the Rev D game program still needs headless race replay and iPhone
++verification; the script checks chip identity and the board reset vector, not
++audible behavior. Avoid altering or suppressing other game sounds.
+--- /dev/null
++++ b/ports/manx_ios/audio/prepare_twin_audio.py
+@@ -0,0 +1,77 @@
++"""Stage verified Twin sound chips against an existing private Rev D input.
++
++Keeps the game program, ROM data, existing saves and original input immutable.
++Local preparation only: no network, staging secrets, or publication.
++"""
++import argparse
++import hashlib
++from pathlib import Path
++import struct
++import zipfile
++import zlib
++
++CHIP_PROGRAM = (0xED9FE4C1, 0x40000, "c3dd8a1324a4dc9b012bd9bf21d1f48578870f72")
++CHIP_SAMPLE0 = (0x58D78CA1, 0x200000, "95275ed8315c044bfde2f23c10416f22627b34df")
++COMMON_TAIL = ("cb2ada0f8a592940de11ee781ad4beb5095c3b37",
++               "70b59da8f2532a02e980caba5bb86ec13a4d7ab5",
++               "9ef5e26db4abf0ed36df63fc246b568e1c5d6cfa")
++TWIN_EEPROM = "5d639800c8bdf8ba6c31ed9a711e4b307233d48b"
++SAMPLE_SIZE = 0x200000
++
++
++def sha1(data):
++    return hashlib.sha1(data, usedforsecurity=False).hexdigest()
++
++
++def chip(archive, spec):
++    crc, size, digest = spec
++    for entry in archive.infolist():
++        if (entry.CRC, entry.file_size) != (crc, size):
++            continue
++        data = archive.read(entry)
++        if len(data) == size and zlib.crc32(data) == crc and sha1(data) == digest:
++            return data
++    raise ValueError("Required verified Twin sound chip is missing")
++
++
++def prepare(existing, source_archive, destination):
++    samples = (existing / "sound_samples.bin").read_bytes()
++    if len(samples) != 4 * SAMPLE_SIZE:
++        raise ValueError("Wrong Rev D prepared sample size")
++    if tuple(sha1(samples[i*SAMPLE_SIZE:(i+1)*SAMPLE_SIZE]) for i in range(1, 4)) != COMMON_TAIL:
++        raise ValueError("The common Rev D sample chips do not match")
++    eeprom = (existing / "twin.eeprom").read_bytes()
++    if len(eeprom) != 128 or sha1(eeprom) != TWIN_EEPROM:
++        raise ValueError("The existing input does not have the verified Twin EEPROM")
++    with zipfile.ZipFile(source_archive) as archive:
++        program = chip(archive, CHIP_PROGRAM)
++        sample0 = chip(archive, CHIP_SAMPLE0)
++    sp_hi, sp_lo, pc_hi, pc_lo = struct.unpack_from("<4H", program)
++    sp, pc = (sp_hi << 16) | sp_lo, (pc_hi << 16) | pc_lo
++    if not 0 < sp <= 0x80000 or sp % 2 or not 0x600000 <= pc < 0x680000 or pc % 2:
++        raise ValueError("Twin reset vector does not match the verified Model 2 sound map")
++    destination.mkdir(mode=0o700)
++    files = {
++        "sound_program.bin": program.ljust(0x80000, b"\0"),
++        "sound_samples.bin": sample0 + samples[SAMPLE_SIZE:],
++    }
++    try:
++        for name, data in files.items():
++            fd = (destination / name).open("xb")
++            with fd:
++                (destination / name).chmod(0o600)
++                fd.write(data)
++    except Exception:
++        for name in files:
++            (destination / name).unlink(missing_ok=True)
++        destination.rmdir()
++        raise
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("existing", type=Path, help="Previously verified private Rev D Twin ROM directory")
++    parser.add_argument("twin_audio_archive", type=Path, help="Authorized archive with the two verified Twin chips")
++    parser.add_argument("destination", type=Path, help="A new private staging directory")
++    args = parser.parse_args()
++    prepare(args.existing, args.twin_audio_archive, args.destination)
+--- a/tests/headless/platform.c
++++ b/tests/headless/platform.c
+@@ -3,6 +3,7 @@
+ #include "model2recomp/model2recomp.h"
+ #include "model2recomp/video.h"
+ #include "model2recomp/io.h"
++#include "model2recomp/copro.h"
+ #include <stdio.h>
+ #include <inttypes.h>
+ #include <stdlib.h>
+@@ -19,6 +20,8 @@
+ {
+     (void)title;
+     (void)scale;
++    const char *geometry_sync = getenv("MANX_COURSE_SYNC");
++    copro_set_shared_geometry_sync(geometry_sync && geometry_sync[0] == '1' && geometry_sync[1] == '\0');
+     const char *first = getenv("MANX_PCM_FIRST_FIELD");
+     const char *last = getenv("MANX_PCM_LAST_FIELD");
+     pcm_first = first ? strtoul(first, NULL, 10) : 1;
+--- /dev/null
++++ b/tests/headless/test_manx_input_policy.c
+@@ -0,0 +1,19 @@
++#include "../../ports/manx_ios/native/ManxInputPolicy.h"
++#include <assert.h>
++
++int main(void)
++{
++    assert(manx_choose_lean(-1, 0.9, 1.0, 1) == -1.0);
++    assert(manx_choose_lean(1, -0.9, -1.0, 1) == 1.0);
++    assert(manx_choose_lean(0, -0.7, 0.4, 1) == -0.7);
++    assert(manx_choose_lean(0, 0.08, -0.9, 1) == -0.9);
++    assert(manx_choose_lean(0, 0.08, 0.95, 0) == 0.08);
++    assert(manx_choose_lean(0, NAN, NAN, 0) == 0.0);
++    assert(manx_bank_byte(0) == 128);
++    assert(manx_bank_byte(-1) == 255);
++    assert(manx_bank_byte(1) == 1);
++    assert(manx_bank_byte(INFINITY) == 128);
++    for (int i = 0; i < 200; ++i)
++        assert(manx_bank_byte((i-100)/100.0) >= manx_bank_byte((i-99)/100.0));
++    return 0;
++}
+--- /dev/null
++++ b/tests/headless/test_manx_twin_audio.py
+@@ -0,0 +1,48 @@
++import importlib.util
++from pathlib import Path
++import struct
++import tempfile
++import unittest
++from unittest.mock import patch
++import zipfile
++import zlib
++
++SCRIPT = Path(__file__).resolve().parents[2] / "ports/manx_ios/audio/prepare_twin_audio.py"
++SPEC = importlib.util.spec_from_file_location("prepare_twin", SCRIPT)
++M = importlib.util.module_from_spec(SPEC)
++SPEC.loader.exec_module(M)
++
++
++class PrepareTwin(unittest.TestCase):
++    def test_replacement_and_fail_closed(self):
++        program = struct.pack("<4H", 0x0007, 0xfffc, 0x0060, 0x0100) + b"mock"
++        chip = b"T" * 16
++        common = [bytes([i]) * 16 for i in range(3)]
++        original = b"D" * 16 + b"".join(common)
++        seed = bytes(128)
++        def spec(data):
++            return zlib.crc32(data), len(data), M.sha1(data)
++        with tempfile.TemporaryDirectory() as tmp, patch.multiple(
++                M, SAMPLE_SIZE=16, CHIP_PROGRAM=spec(program), CHIP_SAMPLE0=spec(chip),
++                TWIN_EEPROM=M.sha1(seed), COMMON_TAIL=tuple(map(M.sha1, common))):
++            root = Path(tmp)
++            src = root / "audio.zip"
++            inputs = root / "input"
++            inputs.mkdir()
++            (inputs / "sound_samples.bin").write_bytes(original)
++            (inputs / "twin.eeprom").write_bytes(seed)
++            with zipfile.ZipFile(src, "w") as out:
++                out.writestr("program", program)
++                out.writestr("sample", chip)
++            M.prepare(inputs, src, root / "new")
++            self.assertEqual((root / "new/sound_samples.bin").read_bytes(), chip + b"".join(common))
++            self.assertEqual((root / "new/sound_program.bin").read_bytes(), program.ljust(0x80000, b"\0"))
++            self.assertEqual((inputs / "sound_samples.bin").read_bytes(), original)
++            with patch.object(M, "CHIP_SAMPLE0", (1, 16, "invalid")):
++                with self.assertRaises(ValueError):
++                    M.prepare(inputs, src, root / "bad")
++            self.assertFalse((root / "bad").exists())
++
++
++if __name__ == "__main__":
++    unittest.main()
