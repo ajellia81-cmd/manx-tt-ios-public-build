@@ -556,7 +556,7 @@
      if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive)
          [self resume];
 +    [self publishDrawableTarget:((MTKView *)self.view).drawableSize];
-     NSURL *inside = [NSBundle.mainBundle URLForResource:@"manxtt" withExtension:nil];
+     NSURL *inside = [NSBundle.mainBundle URLForResource:@"runtime-data" withExtension:nil];
      NSURL *documents = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
      NSURL *data = inside ?: [documents URLByAppendingPathComponent:@"manxtt" isDirectory:YES];
 @@ -108,8 +160,18 @@
