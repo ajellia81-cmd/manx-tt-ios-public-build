@@ -1,0 +1,415 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -94,6 +94,8 @@
+     foreach(_t tilemap geometry eeprom93c46)
+         add_test(NAME ${_t} COMMAND model2recomp_test_${_t})
+     endforeach()
++    add_test(NAME geometry_2x COMMAND model2recomp_test_geometry --2x)
++    add_test(NAME tilemap_2x COMMAND model2recomp_test_tilemap --2x)
+ endif()
+ 
+ # --- Corpus sweep -------------------------------------------------------------
+--- a/include/model2recomp/video.h
++++ b/include/model2recomp/video.h
+@@ -63,8 +63,14 @@
+ /* Project and rasterize the polygon list into the 3D bitmap. */
+ void geo_render_polygons(void);
+ 
+-/* The rendered 3D bitmap: 512 pixels per row, XRGB8888, 0 where nothing drawn. */
++/* Rendered XRGB8888 bitmap: 512 * internal scale pixels per row; 0 if untouched. */
+ const uint32_t *geo_get_destmap(void);
++
++/* Host-only presentation resolution, chosen before model2recomp_init().
++ * Never changes guest video registers, viewport coordinates, or tile data. */
++void video_set_internal_scale(unsigned scale);
++unsigned video_get_internal_scale(void);
++
+ const uint8_t *geo_get_gamma(void);
+ 
+ /* Polygons produced by the last geo_parse. */
+--- a/src/geometry.c
++++ b/src/geometry.c
+@@ -36,7 +36,8 @@
+ 
+ #define FB_WIDTH   496
+ #define FB_HEIGHT  384
+-#define FB_STRIDE  512      /* framebuffer VRAM is 512 pixels wide */
++#define FB_STRIDE  512      /* base row pitch; host-only destination */
++static unsigned s_raster_scale = 1;
+ 
+ #define MAX_POLYGONS 32768
+ #define MAX_VERTS    8
+@@ -1363,10 +1364,16 @@
+     uint32_t *fb = s_destmap;
+     if (!fb) return;
+ 
+-    int min_x = (int)floorf(fminf(fminf(a->x, b->x), c->x));
+-    int max_x = (int)ceilf (fmaxf(fmaxf(a->x, b->x), c->x));
+-    int min_y = (int)floorf(fminf(fminf(a->y, b->y), c->y));
+-    int max_y = (int)ceilf (fmaxf(fmaxf(a->y, b->y), c->y));
++    /* Evaluate geometry coverage and perspective-correct UV at each host
++     * sample, rather than scaling a completed 496x384 3D surface. */
++    const int scale = (int)s_raster_scale;
++    const float ax = a->x * scale, ay = a->y * scale;
++    const float bx = b->x * scale, by = b->y * scale;
++    const float cx = c->x * scale, cy = c->y * scale;
++    int min_x = (int)floorf(fminf(fminf(ax, bx), cx));
++    int max_x = (int)ceilf (fmaxf(fmaxf(ax, bx), cx));
++    int min_y = (int)floorf(fminf(fminf(ay, by), cy));
++    int max_y = (int)ceilf (fmaxf(fmaxf(ay, by), cy));
+ 
+     /* The viewport is in the projected space, y measured from the bottom. */
+     int xoff, yoff;
+@@ -1378,17 +1385,18 @@
+     int vx0 = viewport[0] + xoff, vx1 = viewport[2] + xoff + 1;
+     int vy0 = (384 - viewport[3]) + yoff, vy1 = (384 - viewport[1]) + yoff + 1;
+ 
++    vx0 *= scale; vx1 *= scale;
++    vy0 *= scale; vy1 *= scale;
+     if (min_x < vx0) min_x = vx0;
+     if (min_y < vy0) min_y = vy0;
+     if (max_x > vx1) max_x = vx1;
+     if (max_y > vy1) max_y = vy1;
+     if (min_x < 0) min_x = 0;
+     if (min_y < 0) min_y = 0;
+-    if (max_x > FB_WIDTH)  max_x = FB_WIDTH;
+-    if (max_y > FB_HEIGHT) max_y = FB_HEIGHT;
++    if (max_x > FB_WIDTH * scale)  max_x = FB_WIDTH * scale;
++    if (max_y > FB_HEIGHT * scale) max_y = FB_HEIGHT * scale;
+     if (min_x >= max_x || min_y >= max_y) return;
+ 
+-    float ax = a->x, ay = a->y, bx = b->x, by = b->y, cx = c->x, cy = c->y;
+     float area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+     if (!(fabsf(area) > 1e-6f)) return;
+     float inv_area = 1.0f / area;
+@@ -1402,7 +1410,7 @@
+ 
+     for (int y = min_y; y < max_y; y++) {
+         float py = (float)y + 0.5f;
+-        uint32_t *row = fb + (size_t)y * FB_STRIDE;
++        uint32_t *row = fb + (size_t)y * FB_STRIDE * scale;
+ 
+         for (int x = min_x; x < max_x; x++) {
+             float px = (float)x + 0.5f;
+@@ -1415,7 +1423,7 @@
+                 continue;
+ 
+             /* The checkerboard leaves every other pixel of the grid alone. */
+-            if (sh->checker && !((x ^ y) & 1))
++            if (sh->checker && !(((x >> (scale - 1)) ^ (y >> (scale - 1))) & 1))
+                 continue;
+ 
+             if (row[x])
+@@ -1596,7 +1604,7 @@
+     if (s_render_done)
+         return;
+ 
+-    memset(s_destmap, 0, (size_t)FB_STRIDE * FB_HEIGHT * sizeof(uint32_t));
++    memset(s_destmap, 0, (size_t)FB_STRIDE * FB_HEIGHT * s_raster_scale * s_raster_scale * sizeof(uint32_t));
+ 
+     if (raster->poly_list_index == 0)
+         return;
+@@ -1685,7 +1693,8 @@
+         return;
+     }
+ 
+-    s_destmap = (uint32_t *)calloc((size_t)FB_STRIDE * FB_HEIGHT, sizeof(uint32_t));
++    s_raster_scale = video_get_internal_scale();
++    s_destmap = (uint32_t *)calloc((size_t)FB_STRIDE * FB_HEIGHT * s_raster_scale * s_raster_scale, sizeof(uint32_t));
+     s_raster->poly_list = (polygon_t *)calloc(MAX_POLYGONS, sizeof(polygon_t));
+     if (!s_raster->poly_list || !s_destmap) {
+         fprintf(stderr, "[geo] Out of memory for the polygon list\n");
+@@ -1708,7 +1717,7 @@
+     free(s_geo);     s_geo = NULL;
+ }
+ 
+-/* The rendered 3D bitmap, 512 pixels per row, 0 where nothing was drawn. */
++/* 512 * internal-scale pixels per row; zero where no 3D was drawn. */
+ const uint32_t *geo_get_destmap(void)
+ {
+     return s_destmap;
+--- a/src/video.c
++++ b/src/video.c
+@@ -18,7 +18,12 @@
+ #include <string.h>
+ 
+ /* Video state */
+-static uint8_t *s_framebuffer = NULL;   /* 496x384 RGBX8888 output */
++static uint8_t *s_framebuffer = NULL; /* 496x384 times an integer scale */
++static unsigned s_requested_scale = 1;
++static unsigned s_internal_scale = 1;
++
++void video_set_internal_scale(unsigned scale) { s_requested_scale = scale == 2 ? 2u : 1u; }
++unsigned video_get_internal_scale(void) { return s_internal_scale; }
+ static uint16_t *s_fbvramA = NULL;      /* 512x400 x 16bpp bank A */
+ static uint16_t *s_fbvramB = NULL;      /* 512x400 x 16bpp bank B */
+ static uint32_t *s_textureram0 = NULL;  /* 2MB texture RAM 0 */
+@@ -40,7 +45,8 @@
+ 
+ void video_init(void)
+ {
+-    s_framebuffer  = (uint8_t *)calloc(1, FB_WIDTH * FB_HEIGHT * 4);
++    s_internal_scale = s_requested_scale;
++    s_framebuffer = (uint8_t *)calloc(1, FB_WIDTH * FB_HEIGHT * 4 * s_internal_scale * s_internal_scale);
+     s_fbvramA      = (uint16_t *)calloc(1, 512 * 400 * 2);
+     s_fbvramB      = (uint16_t *)calloc(1, 512 * 400 * 2);
+     s_textureram0  = (uint32_t *)calloc(1, 0x200000);  /* 2MB */
+@@ -51,7 +57,7 @@
+     s_tile_ram     = (uint8_t *)calloc(1, 0x10000);    /* 64KB */
+     s_char_ram     = (uint8_t *)calloc(1, 0x80000);    /* 512KB */
+ 
+-    printf("[video] Initialized (%dx%d)\n", FB_WIDTH, FB_HEIGHT);
++    printf("[video] Initialized (%ux%u)\n", FB_WIDTH * s_internal_scale, FB_HEIGHT * s_internal_scale);
+ }
+ 
+ void video_shutdown(void)
+@@ -490,7 +496,8 @@
+         int src_y = (y + scroll_y) & 0x1FF;
+         int tile_row = src_y >> 3;
+         int fine_y = src_y & 7;
+-        uint8_t *dst_row = s_framebuffer + (size_t)y * FB_WIDTH * 4;
++        const size_t stride = FB_WIDTH * s_internal_scale;
++        uint32_t *dst_row = (uint32_t *)s_framebuffer + (size_t)y * s_internal_scale * stride;
+ 
+         for (int x = x0; x < x1; x++) {
+             if (win >= 0) {
+@@ -515,7 +522,14 @@
+                 continue;
+ 
+             uint32_t pal_index = (((name >> 7) & 0xFF) * 16u + pen) & 0x1FFF;
+-            *(uint32_t *)(dst_row + x * 4) = palette_rgbx(s_palram[pal_index]);
++            const uint32_t pixel = palette_rgbx(s_palram[pal_index]);
++            uint32_t *dst = dst_row + x * s_internal_scale;
++            dst[0] = pixel;
++            if (s_internal_scale == 2) {
++                dst[1] = pixel;
++                dst[stride] = pixel;
++                dst[stride + 1] = pixel;
++            }
+ 
+             /* MODEL2_PROBE=x,y: which tile put this pixel here, and why. */
+             if (x == g_tile_probe_x && y == g_tile_probe_y)
+@@ -622,11 +636,13 @@
+     const uint32_t *scene = geo_get_destmap();
+     g_fb_copied = 0;
+     if (scene) {
+-        for (int y = 0; y < FB_HEIGHT; y++) {
+-            const uint32_t *src = scene + (size_t)y * 512;
+-            uint8_t *dst = s_framebuffer + (size_t)y * FB_WIDTH * 4;
++        const int width = FB_WIDTH * (int)s_internal_scale;
++        const int height = FB_HEIGHT * (int)s_internal_scale;
++        for (int y = 0; y < height; y++) {
++            const uint32_t *src = scene + (size_t)y * 512 * s_internal_scale;
++            uint8_t *dst = s_framebuffer + (size_t)y * width * 4;
+ 
+-            for (int x = 0; x < FB_WIDTH; x++) {
++            for (int x = 0; x < width; x++) {
+                 uint32_t p = src[x];
+                 if (!p) continue;
+                 g_fb_copied++;
+--- a/src/model2recomp.c
++++ b/src/model2recomp.c
+@@ -74,7 +74,7 @@
+     eeprom_init();
+ 
+     /* Initialize platform (SDL2) */
+-    if (!platform_init(window_title, FB_WIDTH, FB_HEIGHT, scale)) {
++    if (!platform_init(window_title, FB_WIDTH * video_get_internal_scale(), FB_HEIGHT * video_get_internal_scale(), scale)) {
+         fprintf(stderr, "[model2recomp] Platform init failed\n");
+         return false;
+     }
+@@ -265,7 +265,7 @@
+     /* Present to screen */
+     const uint8_t *fb = video_get_framebuffer();
+     if (fb) {
+-        platform_present_frame(fb, FB_WIDTH, FB_HEIGHT);
++        platform_present_frame(fb, FB_WIDTH * video_get_internal_scale(), FB_HEIGHT * video_get_internal_scale());
+     }
+ 
+     /* Queue audio */
+@@ -482,7 +482,7 @@
+                 const uint32_t *dm = geo_get_destmap();
+                 unsigned drawn = 0;
+                 unsigned dmcolour = 0; uint32_t dmsample = 0;
+-                if (dm) for (int i = 0; i < 512 * 384; i++) if (dm[i]) {
++                if (dm) for (int i = 0; i < 512 * 384 * (int)(video_get_internal_scale() * video_get_internal_scale()); i++) if (dm[i]) {
+                     drawn++;
+                     if (dm[i] & 0x00FFFFFF) { dmcolour++; dmsample = dm[i]; }
+                 }
+@@ -497,7 +497,7 @@
+                  * geometry one. */
+                 unsigned fbnz = 0;
+                 const uint8_t *fbp = video_get_framebuffer();
+-                if (fbp) for (int i = 0; i < FB_WIDTH * FB_HEIGHT * 4; i++)
++                if (fbp) for (int i = 0; i < FB_WIDTH * FB_HEIGHT * 4 * (int)(video_get_internal_scale() * video_get_internal_scale()); i++)
+                     if (fbp[i] && (i & 3) != 3) fbnz++;
+                 extern unsigned g_fb_copied;
+                 fprintf(stderr, "[fb] nonzero=%u copied=%u\n", fbnz, g_fb_copied);
+--- a/ports/manx_ios/native/NativePlatform.c
++++ b/ports/manx_ios/native/NativePlatform.c
+@@ -2,6 +2,7 @@
+ #include "NativePlatform.h"
+ #include "SDL.h"
+ #include "model2recomp/io.h"
++#include "model2recomp/video.h"
+ #include "model2recomp/copro.h"
+ #include "model2recomp/platform.h"
+ #include <pthread.h>
+@@ -156,6 +157,7 @@
+     romDirectory = rom_path;
+     char *arguments[] = {"manx", (char *)rom_path, "Rev D Twin", "1", NULL};
+     copro_set_shared_geometry_sync(true);
++    video_set_internal_scale(ManxRenderScale);
+     int status = manx_corpus_main(4, arguments);
+     copro_set_shared_geometry_sync(false);
+     return status;
+--- a/ports/manx_ios/native/NativePlatform.h
++++ b/ports/manx_ios/native/NativePlatform.h
+@@ -2,7 +2,7 @@
+ #include <stdbool.h>
+ #include <stdint.h>
+ 
+-enum { ManxWidth = 496, ManxHeight = 384, ManxFrameBytes = ManxWidth * ManxHeight * 4 };
++enum { ManxRenderScale = 2, ManxWidth = 496 * ManxRenderScale, ManxHeight = 384 * ManxRenderScale, ManxFrameBytes = ManxWidth * ManxHeight * 4 };
+ typedef struct { uint8_t gas, brake, steering; bool coin, start; } ManxInput;
+ 
+ void manx_host_set_active(bool active);
+--- a/tests/test_geometry.c
++++ b/tests/test_geometry.c
+@@ -32,6 +32,7 @@
+ #define FB_STRIDE 512
+ #define FB_WIDTH  496
+ #define FB_HEIGHT 384
++static int g_scale = 1;
+ 
+ /* Geo register file: writing to address (function << 4) appends a command
+  * word, and the geo program port appends its operands. */
+@@ -58,9 +59,9 @@
+     int n = 0;
+     if (!map) return 0;
+ 
+-    for (int y = 0; y < FB_HEIGHT; y++)
+-        for (int x = 0; x < FB_WIDTH; x++)
+-            if (map[(size_t)y * FB_STRIDE + x])
++    for (int y = 0; y < FB_HEIGHT * g_scale; y++)
++        for (int x = 0; x < FB_WIDTH * g_scale; x++)
++            if (map[(size_t)y * FB_STRIDE * g_scale + x])
+                 n++;
+     return n;
+ }
+@@ -158,7 +159,7 @@
+ static bool pixel_set(int x, int y)
+ {
+     const uint32_t *map = geo_get_destmap();
+-    return map && map[(size_t)y * FB_STRIDE + x] != 0;
++    return map && map[(size_t)y * g_scale * FB_STRIDE * g_scale + x * g_scale] != 0;
+ }
+ 
+ 
+@@ -252,7 +253,7 @@
+      * lost a half.
+      */
+     int drawn = count_drawn_pixels();
+-    CHECK(drawn > 19000);
++    CHECK(drawn > 19000 * g_scale * g_scale);
+     printf("  quad fills its rectangle: %d pixels (whole rectangle is 22000)\n",
+            drawn);
+ }
+@@ -280,6 +281,20 @@
+     CHECK(!pixel_set(100, 180));
+     CHECK(!pixel_set(300, 350));
+ 
++    if (g_scale == 2) {
++        const uint32_t *map = geo_get_destmap();
++        const size_t pitch = FB_STRIDE * 2;
++        unsigned partial = 0;
++        for (unsigned y = 0; y < FB_HEIGHT; ++y)
++            for (unsigned x = 0; x < FB_WIDTH; ++x) {
++                const uint32_t *pixel = map + 2 * y * pitch + 2 * x;
++                unsigned covered = (pixel[0] != 0) + (pixel[1] != 0) +
++                                   (pixel[pitch] != 0) + (pixel[pitch + 1] != 0);
++                partial += covered != 0 && covered != 4;
++            }
++        /* Upscaling native output cannot produce mixed triangle coverage. */
++        CHECK(partial > 10);
++    }
+     printf("  triangle rasterized at the projected position: %d pixels\n", drawn);
+ }
+ 
+@@ -318,8 +333,10 @@
+     printf("  depth sorting: near=%u far=%u polygon(s)\n", near_count, far_count);
+ }
+ 
+-int main(void)
++int main(int argc, char **argv)
+ {
++    g_scale = argc == 2 && strcmp(argv[1], "--2x") == 0 ? 2 : 1;
++    video_set_internal_scale((unsigned)g_scale);
+     bus_init();
+     video_init();
+     geo_init();
+--- a/tests/test_tilemap.c
++++ b/tests/test_tilemap.c
+@@ -26,6 +26,7 @@
+ 
+ #define FB_WIDTH  496
+ #define FB_HEIGHT 384
++static int g_scale = 1;
+ 
+ /*
+  * Pens are not colours: each 5-bit palette field picks one of 32 ramps in
+@@ -55,7 +56,15 @@
+ static uint32_t pixel_at(int x, int y)
+ {
+     const uint8_t *fb = video_get_framebuffer();
+-    const uint8_t *p = fb + ((size_t)y * FB_WIDTH + x) * 4;
++    const size_t pitch = FB_WIDTH * g_scale * 4;
++    const uint8_t *p = fb + (size_t)y * g_scale * pitch + x * g_scale * 4;
++    if (g_scale == 2) {
++        for (unsigned channel = 0; channel < 4; ++channel) {
++            CHECK(p[channel] == p[channel + 4]);
++            CHECK(p[channel] == p[channel + pitch]);
++            CHECK(p[channel] == p[channel + pitch + 4]);
++        }
++    }
+     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
+ }
+ 
+@@ -83,7 +92,7 @@
+     /* Layer 2 is the opaque one (layer 3 is its window half, drawn only
+      * where the pair mask is set). With every layer off nothing is written,
+      * so the framebuffer keeps whatever was there. */
+-    memset((void *)video_get_framebuffer(), 0x5A, FB_WIDTH * FB_HEIGHT * 4);
++    memset((void *)video_get_framebuffer(), 0x5A, FB_WIDTH * FB_HEIGHT * 4 * g_scale * g_scale);
+     video_render_frame();
+     CHECK(pixel_at(10, 10) == 0x5A5A5A);
+     printf("  layer disable bit: OK\n");
+@@ -96,7 +105,7 @@
+     palette_write(0, 0x001F);              /* pen 0 of colour 0 = full red */
+     fill_tile(0, 0);                       /* tile 0 is all pen 0 */
+ 
+-    memset((void *)video_get_framebuffer(), 0x5A, FB_WIDTH * FB_HEIGHT * 4);
++    memset((void *)video_get_framebuffer(), 0x5A, FB_WIDTH * FB_HEIGHT * 4 * g_scale * g_scale);
+     video_render_frame();
+ 
+     CHECK(pixel_at(0, 0) == rgb(31, 0, 0));
+@@ -234,8 +243,10 @@
+     printf("  pass bit selects pass, not tile: OK\n");
+ }
+ 
+-int main(void)
++int main(int argc, char **argv)
+ {
++    g_scale = argc == 2 && strcmp(argv[1], "--2x") == 0 ? 2 : 1;
++    video_set_internal_scale((unsigned)g_scale);
+     video_init();
+     geo_init();         /* builds the gamma curve */
+     install_ramps();
+@@ -249,6 +260,7 @@
+     test_scroll();
+     test_pass_bit_is_not_part_of_tile_index();
+ 
++    geo_shutdown();
+     video_shutdown();
+ 
+     if (g_failures) {

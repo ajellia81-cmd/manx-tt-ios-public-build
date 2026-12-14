@@ -39,6 +39,9 @@ jobs:
           git -C source apply ../config/revd.patch
           git -C source apply --check ../config/device-followup.patch
           git -C source apply ../config/device-followup.patch
+          git -C source apply --check ../config/display-2x.patch
+          git -C source apply ../config/display-2x.patch
+          python3 -c 'from pathlib import Path; p=Path("source/ports/manx_ios/native/build_iphoneos.sh"); s=p.read_text(); old=chr(34)+"2"+chr(34)+", CFBundleShortVersionString="+chr(34)+"0.2"+chr(34); new=old.replace(chr(34)+"2"+chr(34),chr(34)+"3"+chr(34)).replace("0.2","0.3"); assert s.count(old)==1; p.write_text(s.replace(old,new))'
           (cd source && cc -std=c17 -Wall -Wextra -Werror tests/headless/test_manx_input_policy.c -lm -o "$work/test-manx-input-policy")
           "$work/test-manx-input-policy"
           (cd source && python3 tests/headless/test_manx_twin_audio.py)
