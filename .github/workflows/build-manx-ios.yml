@@ -64,13 +64,17 @@ jobs:
           umask 077
           cd "$RUNNER_TEMP/manx-private"
           repo=ajellia81-cmd/manx-tt-ios-private
-          [[ "$INPUT_ID" =~ ^[0-9]+$ && "$INPUT_SHA" =~ ^[0-9a-fA-F]{64}$ ]]
-          test -n "$GH_TOKEN"
-          test "$(gh api "repos/$repo" --jq .visibility 2>private.log)" = private
-          size=$(gh api "repos/$repo/releases/assets/$INPUT_ID" --jq .size 2>private.log)
-          [[ "$size" =~ ^[0-9]+$ && "$size" -le 100000000 ]]
-          gh api -H 'Accept: application/octet-stream' "repos/$repo/releases/assets/$INPUT_ID" >input.zip 2>private.log
-          test "$(shasum -a 256 input.zip | cut -d' ' -f1)" = "$(printf '%s' "$INPUT_SHA" | tr '[:upper:]' '[:lower:]')"
+          fail() { printf '::error::Manx private input: %s\n' "$1"; exit 1; }
+          [[ "$INPUT_ID" =~ ^[0-9]+$ && "$INPUT_SHA" =~ ^[0-9a-fA-F]{64}$ ]] || fail invalid-request
+          test -n "$GH_TOKEN" || fail read-credential-unavailable
+          visibility=$(gh api "repos/$repo" --jq .visibility 2>private.log) || fail repository-access
+          test "$visibility" = private || fail unexpected-repository-visibility
+          size=$(gh api "repos/$repo/releases/assets/$INPUT_ID" --jq .size 2>private.log) || fail asset-metadata-access
+          [[ "$size" =~ ^[1-9][0-9]{0,8}$ && "$size" -le 100000000 ]] || fail unexpected-asset-size
+          gh api -H 'Accept: application/octet-stream' "repos/$repo/releases/assets/$INPUT_ID" >input.zip 2>private.log || fail asset-download
+          received_size=$(wc -c <input.zip | tr -d '[:space:]')
+          test "$received_size" = "$size" || fail downloaded-size-mismatch
+          test "$(shasum -a 256 input.zip | cut -d' ' -f1)" = "$(printf '%s' "$INPUT_SHA" | tr '[:upper:]' '[:lower:]')" || fail downloaded-digest-mismatch
       - name: Stage-inputs
         run: |
           set -eu
