@@ -11,7 +11,7 @@
  # --- Corpus sweep -------------------------------------------------------------
 --- a/include/model2recomp/video.h
 +++ b/include/model2recomp/video.h
-@@ -63,8 +63,14 @@
+@@ -63,8 +63,28 @@
  /* Project and rasterize the polygon list into the 3D bitmap. */
  void geo_render_polygons(void);
  
@@ -24,22 +24,81 @@
 +void video_set_internal_scale(unsigned scale);
 +unsigned video_get_internal_scale(void);
 +
++/* Experimental geometry extension; call enable before boot. Mode selection
++ * is external, because not all games distinguish a 3D menu from a race in
++ * their geometry window configuration. No shipping frontend enables this. */
++enum { MODEL2_WIDE_PAD = 169 };
++void geo_enable_experimental_wide(bool enable);
++bool geo_experimental_wide_enabled(void);
++void geo_request_experimental_wide_frame(bool wide);
++void geo_set_wide_scene_detector(bool (*detector)(void));
++int geo_destmap_pitch(void);
++int geo_frame_side_pad(void);
++unsigned video_get_frame_width(void);
++unsigned video_get_frame_height(void);
++
++
  const uint8_t *geo_get_gamma(void);
  
  /* Polygons produced by the last geo_parse. */
 --- a/src/geometry.c
 +++ b/src/geometry.c
-@@ -36,7 +36,8 @@
+@@ -36,7 +36,21 @@
  
  #define FB_WIDTH   496
  #define FB_HEIGHT  384
 -#define FB_STRIDE  512      /* framebuffer VRAM is 512 pixels wide */
 +#define FB_STRIDE  512      /* base row pitch; host-only destination */
 +static unsigned s_raster_scale = 1;
++static bool s_wide_enabled, s_wide_requested, s_wide_parsed;
++static bool (*s_wide_detector)(void);
++void geo_set_wide_scene_detector(bool (*detector)(void)) { s_wide_detector = detector; }
++static int s_render_side_pad, s_destmap_pitch;
++void geo_enable_experimental_wide(bool enable) {
++    s_wide_enabled = enable;
++    s_wide_requested = false;
++}
++bool geo_experimental_wide_enabled(void) { return s_wide_enabled; }
++void geo_request_experimental_wide_frame(bool wide) { s_wide_requested = wide && s_wide_enabled; }
++int geo_destmap_pitch(void) { return s_destmap_pitch; }
++int geo_frame_side_pad(void) { return s_render_side_pad; }
++
  
  #define MAX_POLYGONS 32768
  #define MAX_VERTS    8
-@@ -1363,10 +1364,16 @@
+@@ -509,6 +523,14 @@
+ 
+             float left   = (float)(raster->center[i][0] - raster->viewport[0]);
+             float right  = (float)(raster->viewport[2] - raster->center[i][0]);
++            int xoff;
++            video_get_crtc_offsets(&xoff, NULL);
++            if (s_wide_parsed &&
++                raster->viewport[0] + xoff <= 8 &&
++                raster->viewport[2] + xoff >= FB_WIDTH - 8) {
++                left += MODEL2_WIDE_PAD;
++                right += MODEL2_WIDE_PAD;
++            }
+             float top    = (float)(raster->viewport[3] - raster->center[i][1]);
+             float bottom = (float)(raster->center[i][1] - raster->viewport[1]);
+ 
+@@ -1086,6 +1108,7 @@
+     g_geo_parse_first = shas(&in, 1) ? in.p[0] : 0;
+     g_geo_parses++;
+ 
++    s_wide_parsed = s_wide_enabled && (s_wide_detector ? s_wide_detector() : s_wide_requested);
+     geo_frame_start();
+ 
+     while (!end_code && shas(&in, 1) && op_count++ < 0x8000) {
+@@ -1115,7 +1138,7 @@
+     video_get_crtc_offsets(&xoff, &yoff);
+ 
+     for (int i = 0; i < poly->num_vertices; i++) {
+-        poly->v[i].x = xoff + poly->center[0]
++        poly->v[i].x = s_render_side_pad + xoff + poly->center[0]
+                      + (poly->v[i].x / (poly->v[i].pz + FLT_MIN));
+         poly->v[i].y = ((384 - poly->center[1]) + yoff)
+                      - (poly->v[i].y / (poly->v[i].pz + FLT_MIN));
+@@ -1363,10 +1386,16 @@
      uint32_t *fb = s_destmap;
      if (!fb) return;
  
@@ -60,9 +119,19 @@
  
      /* The viewport is in the projected space, y measured from the bottom. */
      int xoff, yoff;
-@@ -1378,17 +1385,18 @@
+@@ -1377,18 +1406,28 @@
+      * draws nothing. */
      int vx0 = viewport[0] + xoff, vx1 = viewport[2] + xoff + 1;
      int vy0 = (384 - viewport[3]) + yoff, vy1 = (384 - viewport[1]) + yoff + 1;
++    const int frame_width = FB_WIDTH + 2 * s_render_side_pad;
++    const bool extend_window = s_render_side_pad && vx0 <= 8 && vx1 >= FB_WIDTH - 7;
++    if (extend_window) {
++        vx0 = 0;
++        vx1 = frame_width;
++    } else {
++        vx0 += s_render_side_pad;
++        vx1 += s_render_side_pad;
++    }
  
 +    vx0 *= scale; vx1 *= scale;
 +    vy0 *= scale; vy1 *= scale;
@@ -74,7 +143,7 @@
      if (min_y < 0) min_y = 0;
 -    if (max_x > FB_WIDTH)  max_x = FB_WIDTH;
 -    if (max_y > FB_HEIGHT) max_y = FB_HEIGHT;
-+    if (max_x > FB_WIDTH * scale)  max_x = FB_WIDTH * scale;
++    if (max_x > frame_width * scale)  max_x = frame_width * scale;
 +    if (max_y > FB_HEIGHT * scale) max_y = FB_HEIGHT * scale;
      if (min_x >= max_x || min_y >= max_y) return;
  
@@ -82,44 +151,48 @@
      float area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
      if (!(fabsf(area) > 1e-6f)) return;
      float inv_area = 1.0f / area;
-@@ -1402,7 +1410,7 @@
+@@ -1402,7 +1441,7 @@
  
      for (int y = min_y; y < max_y; y++) {
          float py = (float)y + 0.5f;
 -        uint32_t *row = fb + (size_t)y * FB_STRIDE;
-+        uint32_t *row = fb + (size_t)y * FB_STRIDE * scale;
++        uint32_t *row = fb + (size_t)y * s_destmap_pitch;
  
          for (int x = min_x; x < max_x; x++) {
              float px = (float)x + 0.5f;
-@@ -1415,7 +1423,7 @@
+@@ -1415,7 +1454,7 @@
                  continue;
  
              /* The checkerboard leaves every other pixel of the grid alone. */
 -            if (sh->checker && !((x ^ y) & 1))
-+            if (sh->checker && !(((x >> (scale - 1)) ^ (y >> (scale - 1))) & 1))
++            if (sh->checker && !(((x >> (scale - 1)) ^ s_render_side_pad ^ (y >> (scale - 1))) & 1))
                  continue;
  
              if (row[x])
-@@ -1596,7 +1604,7 @@
+@@ -1596,7 +1635,8 @@
      if (s_render_done)
          return;
  
 -    memset(s_destmap, 0, (size_t)FB_STRIDE * FB_HEIGHT * sizeof(uint32_t));
-+    memset(s_destmap, 0, (size_t)FB_STRIDE * FB_HEIGHT * s_raster_scale * s_raster_scale * sizeof(uint32_t));
++    s_render_side_pad = s_wide_parsed ? MODEL2_WIDE_PAD : 0;
++    memset(s_destmap, 0, (size_t)s_destmap_pitch * FB_HEIGHT * s_raster_scale * sizeof(uint32_t));
  
      if (raster->poly_list_index == 0)
          return;
-@@ -1685,7 +1693,8 @@
+@@ -1685,7 +1725,11 @@
          return;
      }
  
 -    s_destmap = (uint32_t *)calloc((size_t)FB_STRIDE * FB_HEIGHT, sizeof(uint32_t));
 +    s_raster_scale = video_get_internal_scale();
-+    s_destmap = (uint32_t *)calloc((size_t)FB_STRIDE * FB_HEIGHT * s_raster_scale * s_raster_scale, sizeof(uint32_t));
++    s_destmap_pitch = (FB_STRIDE + (s_wide_enabled ? 2 * MODEL2_WIDE_PAD : 0)) * s_raster_scale;
++    s_wide_parsed = false;
++    s_render_side_pad = 0;
++    s_destmap = (uint32_t *)calloc((size_t)s_destmap_pitch * FB_HEIGHT * s_raster_scale, sizeof(uint32_t));
      s_raster->poly_list = (polygon_t *)calloc(MAX_POLYGONS, sizeof(polygon_t));
      if (!s_raster->poly_list || !s_destmap) {
          fprintf(stderr, "[geo] Out of memory for the polygon list\n");
-@@ -1708,7 +1717,7 @@
+@@ -1708,7 +1752,7 @@
      free(s_geo);     s_geo = NULL;
  }
  
@@ -144,17 +217,26 @@
  static uint16_t *s_fbvramA = NULL;      /* 512x400 x 16bpp bank A */
  static uint16_t *s_fbvramB = NULL;      /* 512x400 x 16bpp bank B */
  static uint32_t *s_textureram0 = NULL;  /* 2MB texture RAM 0 */
-@@ -40,7 +45,8 @@
+@@ -37,10 +42,17 @@
+ 
+ #define FB_WIDTH  496
+ #define FB_HEIGHT 384
++static unsigned s_frame_width, s_center_pad;
++unsigned video_get_frame_width(void) { return s_frame_width; }
++unsigned video_get_frame_height(void) { return FB_HEIGHT * s_internal_scale; }
  
  void video_init(void)
  {
 -    s_framebuffer  = (uint8_t *)calloc(1, FB_WIDTH * FB_HEIGHT * 4);
 +    s_internal_scale = s_requested_scale;
-+    s_framebuffer = (uint8_t *)calloc(1, FB_WIDTH * FB_HEIGHT * 4 * s_internal_scale * s_internal_scale);
++    s_center_pad = 0;
++    s_frame_width = FB_WIDTH * s_internal_scale;
++    const unsigned capacity = FB_WIDTH + (geo_experimental_wide_enabled() ? 2 * MODEL2_WIDE_PAD : 0);
++    s_framebuffer = (uint8_t *)calloc(1, capacity * FB_HEIGHT * 4 * s_internal_scale * s_internal_scale);
      s_fbvramA      = (uint16_t *)calloc(1, 512 * 400 * 2);
      s_fbvramB      = (uint16_t *)calloc(1, 512 * 400 * 2);
      s_textureram0  = (uint32_t *)calloc(1, 0x200000);  /* 2MB */
-@@ -51,7 +57,7 @@
+@@ -51,7 +63,7 @@
      s_tile_ram     = (uint8_t *)calloc(1, 0x10000);    /* 64KB */
      s_char_ram     = (uint8_t *)calloc(1, 0x80000);    /* 512KB */
  
@@ -163,17 +245,17 @@
  }
  
  void video_shutdown(void)
-@@ -490,7 +496,8 @@
+@@ -490,7 +502,8 @@
          int src_y = (y + scroll_y) & 0x1FF;
          int tile_row = src_y >> 3;
          int fine_y = src_y & 7;
 -        uint8_t *dst_row = s_framebuffer + (size_t)y * FB_WIDTH * 4;
-+        const size_t stride = FB_WIDTH * s_internal_scale;
-+        uint32_t *dst_row = (uint32_t *)s_framebuffer + (size_t)y * s_internal_scale * stride;
++        const size_t stride = s_frame_width;
++        uint32_t *dst_row = (uint32_t *)s_framebuffer + (size_t)y * s_internal_scale * stride + s_center_pad;
  
          for (int x = x0; x < x1; x++) {
              if (win >= 0) {
-@@ -515,7 +522,14 @@
+@@ -515,7 +528,14 @@
                  continue;
  
              uint32_t pal_index = (((name >> 7) & 0xFF) * 16u + pen) & 0x1FFF;
@@ -189,21 +271,44 @@
  
              /* MODEL2_PROBE=x,y: which tile put this pixel here, and why. */
              if (x == g_tile_probe_x && y == g_tile_probe_y)
-@@ -622,11 +636,13 @@
+@@ -598,6 +618,23 @@
+ {
+     if (!s_framebuffer) return;
+ 
++    const unsigned pad = (unsigned)geo_frame_side_pad() * s_internal_scale;
++    const unsigned width = FB_WIDTH * s_internal_scale + 2 * pad;
++    if (width != s_frame_width) {
++        memset(s_framebuffer, 0, (size_t)width * video_get_frame_height() * 4);
++        s_frame_width = width;
++        s_center_pad = pad;
++    }
++    /* The board supplies no tile data outside its authored viewport. Clear
++     * the extended sides every field rather than leaking last frame there. */
++    if (pad) {
++        for (unsigned y = 0; y < video_get_frame_height(); ++y) {
++            uint8_t *row = s_framebuffer + (size_t)y * width * 4;
++            memset(row, 0, (size_t)pad * 4);
++            memset(row + (width - pad) * 4, 0, (size_t)pad * 4);
++        }
++    }
++
+     {
+         static bool read;
+         if (!read) {
+@@ -622,11 +659,12 @@
      const uint32_t *scene = geo_get_destmap();
      g_fb_copied = 0;
      if (scene) {
 -        for (int y = 0; y < FB_HEIGHT; y++) {
 -            const uint32_t *src = scene + (size_t)y * 512;
 -            uint8_t *dst = s_framebuffer + (size_t)y * FB_WIDTH * 4;
-+        const int width = FB_WIDTH * (int)s_internal_scale;
-+        const int height = FB_HEIGHT * (int)s_internal_scale;
++        const int height = (int)video_get_frame_height();
 +        for (int y = 0; y < height; y++) {
-+            const uint32_t *src = scene + (size_t)y * 512 * s_internal_scale;
++            const uint32_t *src = scene + (size_t)y * geo_destmap_pitch();
 +            uint8_t *dst = s_framebuffer + (size_t)y * width * 4;
  
 -            for (int x = 0; x < FB_WIDTH; x++) {
-+            for (int x = 0; x < width; x++) {
++            for (unsigned x = 0; x < width; x++) {
                  uint32_t p = src[x];
                  if (!p) continue;
                  g_fb_copied++;
@@ -223,57 +328,255 @@
      const uint8_t *fb = video_get_framebuffer();
      if (fb) {
 -        platform_present_frame(fb, FB_WIDTH, FB_HEIGHT);
-+        platform_present_frame(fb, FB_WIDTH * video_get_internal_scale(), FB_HEIGHT * video_get_internal_scale());
++        platform_present_frame(fb, video_get_frame_width(), video_get_frame_height());
      }
  
      /* Queue audio */
-@@ -482,7 +482,7 @@
+@@ -381,12 +381,13 @@
+         return;
+     }
+ 
+-    fprintf(f, "P6\n%d %d\n255\n", FB_WIDTH, FB_HEIGHT);
+-    for (int i = 0; i < FB_WIDTH * FB_HEIGHT; i++)
++    const unsigned width = video_get_frame_width(), height = video_get_frame_height();
++    fprintf(f, "P6\n%u %u\n255\n", width, height);
++    for (size_t i = 0; i < (size_t)width * height; i++)
+         fwrite(&fb[i * 4], 1, 3, f);   /* RGBX -> RGB */
+     fclose(f);
+ 
+-    printf("[model2recomp] Wrote %s (%dx%d)\n", path, FB_WIDTH, FB_HEIGHT);
++    printf("[model2recomp] Wrote %s (%ux%u)\n", path, width, height);
+ }
+ 
+ /* --- Video field sync (see model2recomp.h) --- */
+@@ -482,7 +483,7 @@
                  const uint32_t *dm = geo_get_destmap();
                  unsigned drawn = 0;
                  unsigned dmcolour = 0; uint32_t dmsample = 0;
 -                if (dm) for (int i = 0; i < 512 * 384; i++) if (dm[i]) {
-+                if (dm) for (int i = 0; i < 512 * 384 * (int)(video_get_internal_scale() * video_get_internal_scale()); i++) if (dm[i]) {
++                if (dm) for (size_t i = 0; i < (size_t)geo_destmap_pitch() * video_get_frame_height(); i++) if (dm[i]) {
                      drawn++;
                      if (dm[i] & 0x00FFFFFF) { dmcolour++; dmsample = dm[i]; }
                  }
-@@ -497,7 +497,7 @@
+@@ -497,7 +498,7 @@
                   * geometry one. */
                  unsigned fbnz = 0;
                  const uint8_t *fbp = video_get_framebuffer();
 -                if (fbp) for (int i = 0; i < FB_WIDTH * FB_HEIGHT * 4; i++)
-+                if (fbp) for (int i = 0; i < FB_WIDTH * FB_HEIGHT * 4 * (int)(video_get_internal_scale() * video_get_internal_scale()); i++)
++                if (fbp) for (size_t i = 0; i < (size_t)video_get_frame_width() * video_get_frame_height() * 4; i++)
                      if (fbp[i] && (i & 3) != 3) fbnz++;
                  extern unsigned g_fb_copied;
                  fprintf(stderr, "[fb] nonzero=%u copied=%u\n", fbnz, g_fb_copied);
 --- a/ports/manx_ios/native/NativePlatform.c
 +++ b/ports/manx_ios/native/NativePlatform.c
-@@ -2,6 +2,7 @@
+@@ -1,10 +1,13 @@
+ #define _POSIX_C_SOURCE 200809L
  #include "NativePlatform.h"
++#include "ManxRaceWide.h"
  #include "SDL.h"
  #include "model2recomp/io.h"
 +#include "model2recomp/video.h"
  #include "model2recomp/copro.h"
  #include "model2recomp/platform.h"
  #include <pthread.h>
-@@ -156,6 +157,7 @@
++#include <stdatomic.h>
+ #include <setjmp.h>
+ #include <string.h>
+ #include <stdio.h>
+@@ -16,6 +19,15 @@
+ static ManxInput input = {.steering = 128};
+ static ManxInput boardInput;
+ static uint8_t frame[ManxFrameBytes];
++static int frameWidth;
++static atomic_bool raceWide;
++void manx_host_set_race_wide(bool enabled) {
++    atomic_store_explicit(&raceWide, enabled, memory_order_relaxed);
++}
++static bool detect_race_wide(void) {
++    return atomic_load_explicit(&raceWide, memory_order_relaxed) &&
++           manx_revd_twin_race_hud(tile_read);
++}
+ static jmp_buf guestExit;
+ static const char *romDirectory;
+ static uint64_t pausedAt, pausedTotal;
+@@ -60,12 +72,14 @@
+     pthread_mutex_unlock(&lock);
+ }
+ 
+-bool manx_host_copy_frame(uint8_t *destination)
++bool manx_host_copy_frame(uint8_t *destination, int *width)
+ {
+     pthread_mutex_lock(&lock);
+     bool available = ready;
+-    if (available)
+-        memcpy(destination, frame, sizeof frame);
++    if (available) {
++        *width = frameWidth;
++        memcpy(destination, frame, (size_t)frameWidth * ManxHeight * 4);
++    }
+     pthread_mutex_unlock(&lock);
+     return available;
+ }
+@@ -125,11 +139,12 @@
+ 
+ void platform_present_frame(const uint8_t *pixels, int width, int height)
+ {
+-    if (!pixels || width != ManxWidth || height != ManxHeight)
++    if (!pixels || (width != ManxWidth && width != ManxWideWidth) || height != ManxHeight)
+         return;
+     pthread_mutex_lock(&lock);
+     if (active && !stopped) {
+-        memcpy(frame, pixels, sizeof frame);
++        frameWidth = width;
++        memcpy(frame, pixels, (size_t)width * height * 4);
+         ready = true;
+     }
+     pthread_mutex_unlock(&lock);
+@@ -156,6 +171,9 @@
      romDirectory = rom_path;
      char *arguments[] = {"manx", (char *)rom_path, "Rev D Twin", "1", NULL};
      copro_set_shared_geometry_sync(true);
 +    video_set_internal_scale(ManxRenderScale);
++    geo_enable_experimental_wide(true);
++    geo_set_wide_scene_detector(detect_race_wide);
      int status = manx_corpus_main(4, arguments);
      copro_set_shared_geometry_sync(false);
      return status;
 --- a/ports/manx_ios/native/NativePlatform.h
 +++ b/ports/manx_ios/native/NativePlatform.h
-@@ -2,7 +2,7 @@
+@@ -1,12 +1,14 @@
+ #pragma once
  #include <stdbool.h>
  #include <stdint.h>
++#include "model2recomp/video.h"
  
 -enum { ManxWidth = 496, ManxHeight = 384, ManxFrameBytes = ManxWidth * ManxHeight * 4 };
-+enum { ManxRenderScale = 2, ManxWidth = 496 * ManxRenderScale, ManxHeight = 384 * ManxRenderScale, ManxFrameBytes = ManxWidth * ManxHeight * 4 };
++enum { ManxRenderScale = 2, ManxWidth = 496 * ManxRenderScale, ManxHeight = 384 * ManxRenderScale, ManxWideWidth = ManxWidth + 2 * MODEL2_WIDE_PAD * ManxRenderScale, ManxFrameBytes = ManxWideWidth * ManxHeight * 4 };
  typedef struct { uint8_t gas, brake, steering; bool coin, start; } ManxInput;
  
  void manx_host_set_active(bool active);
+ void manx_host_set_input(ManxInput input);
+-bool manx_host_copy_frame(uint8_t *frame);
++bool manx_host_copy_frame(uint8_t *frame, int *width);
++void manx_host_set_race_wide(bool enabled);
+ void manx_host_request_stop(void);
+ int manx_host_run(const char *rom_path);
+--- a/ports/manx_ios/native/NativeMain.m
++++ b/ports/manx_ios/native/NativeMain.m
+@@ -13,7 +13,7 @@
+ @implementation ManxController {
+     id<MTLCommandQueue> _commands;
+     id<MTLRenderPipelineState> _pipeline;
+-    id<MTLTexture> _frameTexture;
++    id<MTLTexture> _frameTexture, _wideFrameTexture;
+     id<MTLCommandBuffer> _frameInFlight;
+     ManxAudioOutput *_audio;
+     NSMutableData *_bytes;
+@@ -23,7 +23,7 @@
+     double _neutral;
+     NSInteger _orientation;
+     BOOL _centered, _motionEnabled, _guideWasPressed;
+-    BOOL _foreground, _settingsOpen, _smoothDisplay;
++    BOOL _foreground, _settingsOpen, _smoothDisplay, _raceWide;
+     unsigned _held;
+ }
+ 
+@@ -45,14 +45,19 @@
+     _motion = [CMMotionManager new];
+     _motion.deviceMotionUpdateInterval = 0.01;
+     NSUserDefaults *settings = NSUserDefaults.standardUserDefaults;
+-    [settings registerDefaults:@{@"manx.motion": @YES, @"manx.smoothDisplay": @NO}];
++    [settings registerDefaults:@{@"manx.motion": @YES, @"manx.smoothDisplay": @NO, @"manx.raceWide": @NO}];
+     _motionEnabled = [settings boolForKey:@"manx.motion"];
+     _smoothDisplay = [settings boolForKey:@"manx.smoothDisplay"];
++    _raceWide = [settings boolForKey:@"manx.raceWide"];
++    manx_host_set_race_wide(_raceWide);
+     MTLTextureDescriptor *texture = [MTLTextureDescriptor
+         texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:ManxWidth height:ManxHeight mipmapped:NO];
+     texture.storageMode = MTLStorageModeShared;
+     texture.usage = MTLTextureUsageShaderRead;
+     _frameTexture = [view.device newTextureWithDescriptor:texture];
++    texture.width = ManxWideWidth;
++    _wideFrameTexture = [view.device newTextureWithDescriptor:texture];
++    if (!_wideFrameTexture) manx_host_set_race_wide(NO);
+     self.view = view;
+     _touch = [UIStackView new];
+     _touch.spacing = 10;
+@@ -158,6 +163,17 @@
+         [NSUserDefaults.standardUserDefaults setBool:owner->_smoothDisplay forKey:@"manx.smoothDisplay"];
+         [owner closeSettings];
+     }]];
++    if (_wideFrameTexture) {
++        [menu addAction:[UIAlertAction actionWithTitle:(_raceWide ? @"레이스 와이드 화면 끄기" : @"레이스 와이드 화면 켜기")
++            style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
++            typeof(self) owner = weakSelf;
++            if (!owner) return;
++            owner->_raceWide = !owner->_raceWide;
++            [NSUserDefaults.standardUserDefaults setBool:owner->_raceWide forKey:@"manx.raceWide"];
++            manx_host_set_race_wide(owner->_raceWide);
++            [owner closeSettings];
++        }]];
++    }
+     [menu addAction:[UIAlertAction actionWithTitle:@"계속" style:UIAlertActionStyleCancel
+         handler:^(__unused UIAlertAction *action) { [weakSelf closeSettings]; }]];
+     [self presentViewController:menu animated:YES completion:nil];
+@@ -223,23 +239,26 @@
+ 
+ - (void)drawInMTKView:(MTKView *)view {
+     [self updateInputs];
+-    if (!_pipeline || !manx_host_copy_frame(_bytes.mutableBytes))
++    int frameWidth = 0;
++    if (!_pipeline || (_frameInFlight && _frameInFlight.status < MTLCommandBufferStatusCompleted) ||
++        !manx_host_copy_frame(_bytes.mutableBytes, &frameWidth))
+         return;
++    id<MTLTexture> activeTexture = frameWidth == ManxWideWidth ? _wideFrameTexture : _frameTexture;
++    if (!activeTexture) return;
+     MTLRenderPassDescriptor *pass = view.currentRenderPassDescriptor;
+     id<CAMetalDrawable> drawable = view.currentDrawable;
+     if (!pass || !drawable)
+         return;
+-    if (!_frameTexture || (_frameInFlight && _frameInFlight.status < MTLCommandBufferStatusCompleted)) return;
+-    [_frameTexture replaceRegion:MTLRegionMake2D(0, 0, ManxWidth, ManxHeight) mipmapLevel:0
+-                  withBytes:_bytes.bytes bytesPerRow:ManxWidth * 4];
++    [activeTexture replaceRegion:MTLRegionMake2D(0, 0, frameWidth, ManxHeight) mipmapLevel:0
++                  withBytes:_bytes.bytes bytesPerRow:frameWidth * 4];
+     id<MTLCommandBuffer> commands = [_commands commandBuffer];
+     id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+     CGSize size = view.drawableSize;
+-    double scale = fmin(size.width / ManxWidth, size.height / ManxHeight);
+-    [encoder setViewport:(MTLViewport){(size.width - ManxWidth * scale) / 2,
+-        (size.height - ManxHeight * scale) / 2, ManxWidth * scale, ManxHeight * scale, 0, 1}];
++    double scale = fmin(size.width / frameWidth, size.height / ManxHeight);
++    [encoder setViewport:(MTLViewport){(size.width - frameWidth * scale) / 2,
++        (size.height - ManxHeight * scale) / 2, frameWidth * scale, ManxHeight * scale, 0, 1}];
+     [encoder setRenderPipelineState:_pipeline];
+-    [encoder setFragmentTexture:_frameTexture atIndex:0];
++    [encoder setFragmentTexture:activeTexture atIndex:0];
+     const uint32_t smooth = _smoothDisplay ? 1 : 0;
+     [encoder setFragmentBytes:&smooth length:sizeof smooth atIndex:0];
+     [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+--- a/tests/headless/test_native_host.c
++++ b/tests/headless/test_native_host.c
+@@ -18,13 +18,16 @@
+ {
+     assert(argc == 2);
+     pthread_t worker;
++    int width = 0;
++    manx_host_set_race_wide(true);
+     assert(pthread_create(&worker, NULL, board, argv[1]) == 0);
+     wait_short();
+-    assert(!manx_host_copy_frame(pixels));
++    assert(!manx_host_copy_frame(pixels, &width));
+     manx_host_set_active(true);
+-    for (unsigned attempt = 0; attempt < 300 && !manx_host_copy_frame(pixels); ++attempt)
++    for (unsigned attempt = 0; attempt < 300 && !manx_host_copy_frame(pixels, &width); ++attempt)
+         wait_short();
+-    assert(manx_host_copy_frame(pixels));
++    assert(manx_host_copy_frame(pixels, &width));
++    assert(width == ManxWidth);  /* startup never switches to race widescreen */
+     manx_host_set_input((ManxInput){.gas = 200, .brake = 180, .steering = 122});
+     manx_host_set_active(false);
+     wait_short();
 --- a/tests/test_geometry.c
 +++ b/tests/test_geometry.c
 @@ -32,6 +32,7 @@
@@ -413,3 +716,19 @@
      video_shutdown();
  
      if (g_failures) {
+--- /dev/null
++++ b/ports/manx_ios/native/ManxRaceWide.h
+@@ -0,0 +1,13 @@
++#pragma once
++#include <stdbool.h>
++#include <stdint.h>
++
++/* Exact Rev D Twin race-HUD tile signatures. These authored non-scrolling
++ * words remain unchanged while racer position, time and map animate. Require
++ * all three independent runs rather than guessing by screen coverage. */
++static inline bool manx_revd_twin_race_hud(uint16_t (*tile)(uint32_t))
++{
++    return tile(0x84) == 0x9b80 && tile(0x8f) == 0x9b8a &&
++           tile(0x9c) == 0x9980 && tile(0xa1) == 0x9985 &&
++           tile(0xae) == 0x9b00 && tile(0xb9) == 0x9b0b;
++}
