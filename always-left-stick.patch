@@ -1,0 +1,114 @@
+diff --git a/ports/manx_ios/native/ManxInputPolicy.h b/ports/manx_ios/native/ManxInputPolicy.h
+index ab0734a..b8c28b7 100644
+--- a/ports/manx_ios/native/ManxInputPolicy.h
++++ b/ports/manx_ios/native/ManxInputPolicy.h
+@@ -9,14 +9,18 @@ static inline double manx_clamp_axis(double value)
+     return fmax(-1.0, fmin(1.0, value));
+ }
+ 
+-/* Explicit touch/D-pad input wins, then an intentionally moved stick.
+- * Let tilt drive only while those inputs are idle, including while choosing a course. */
+-static inline double manx_choose_lean(int discrete, double stick, double tilt, int tilt_available)
++/* Active left stick always wins, independent of tilt and the secondary
++ * binding. Keep deliberate digital steering ahead of optional right stick,
++ * and only fall back to tilt while all manual controls are idle. */
++static inline double manx_choose_lean(double left_stick, int discrete, double right_stick,
++                                     double tilt, int tilt_available)
+ {
++    left_stick = manx_clamp_axis(left_stick);
++    if (fabs(left_stick) >= 0.15) return left_stick;
+     if (discrete) return discrete < 0 ? -1.0 : 1.0;
+-    stick = manx_clamp_axis(stick);
+-    if (fabs(stick) >= 0.15 || !tilt_available) return stick;
+-    return manx_clamp_axis(tilt);
++    right_stick = manx_clamp_axis(right_stick);
++    if (fabs(right_stick) >= 0.15) return right_stick;
++    return tilt_available ? manx_clamp_axis(tilt) : 0;
+ }
+ static inline uint8_t manx_bank_byte(double lean)
+ {
+diff --git a/ports/manx_ios/native/NativeMain.m b/ports/manx_ios/native/NativeMain.m
+index 44c7371..a9f6c34 100644
+--- a/ports/manx_ios/native/NativeMain.m
++++ b/ports/manx_ios/native/NativeMain.m
+@@ -295,15 +295,18 @@ static float manxPadBindingValue(GCExtendedGamepad *pad, ManxPadBinding binding)
+         _bindings[i] = value >= 0 && value < ManxBindCount ? value : defaults[i];
+     }
+     const NSInteger steering = [settings integerForKey:keys[4]];
+-    _steeringBinding = steering >= 0 && steering < 3 ? steering : 0;
++    /* v4's right-stick choice stays enabled. Its D-pad-only mode now
++     * means no optional right stick; left stick is always available. */
++    _steeringBinding = steering == 1 ? 1 : 0;
+ }
+ - (void)chooseMapping:(NSUInteger)action {
+-    NSArray<NSString *> *actions = @[@"가속", @"브레이크", @"코인", @"시작", @"패드 조향"];
+-    NSArray<NSString *> *choices = action == 4 ? @[@"왼쪽 스틱 / 방향키", @"오른쪽 스틱 / 방향키", @"방향키만"] :
++    NSArray<NSString *> *actions = @[@"가속", @"브레이크", @"코인", @"시작", @"패드 보조 조향"];
++    NSArray<NSString *> *choices = action == 4 ? @[@"방향키", @"방향키 + 오른쪽 스틱"] :
+         @[@"A", @"B", @"X", @"Y", @"L1", @"R1", @"L2", @"R2", @"옵션 / Select", @"메뉴 / Start", @"A 또는 Start"];
+     NSInteger current = action == 4 ? _steeringBinding : _bindings[action];
+     UIAlertController *menu = [UIAlertController alertControllerWithTitle:actions[action]
+-        message:@"가이드 버튼은 설정 열기용으로 유지됩니다." preferredStyle:UIAlertControllerStyleAlert];
++        message:(action == 4 ? @"왼쪽 스틱을 움직이면 보조 조향이나 기울기보다 항상 우선합니다." :
++            @"가이드 버튼은 설정 열기용으로 유지됩니다.") preferredStyle:UIAlertControllerStyleAlert];
+     typeof(self) __weak weakSelf = self;
+     [choices enumerateObjectsUsingBlock:^(NSString *name, NSUInteger i, BOOL *stop) {
+         (void)stop;
+@@ -324,7 +327,7 @@ static float manxPadBindingValue(GCExtendedGamepad *pad, ManxPadBinding binding)
+ - (void)openControllerMappings {
+     UIAlertController *menu = [UIAlertController alertControllerWithTitle:@"컨트롤러 버튼 변경"
+         message:nil preferredStyle:UIAlertControllerStyleAlert];
+-    NSArray<NSString *> *titles = @[@"가속", @"브레이크", @"코인", @"시작", @"패드 조향"];
++    NSArray<NSString *> *titles = @[@"가속", @"브레이크", @"코인", @"시작", @"패드 보조 조향"];
+     typeof(self) __weak weakSelf = self;
+     [titles enumerateObjectsUsingBlock:^(NSString *name, NSUInteger i, BOOL *stop) {
+         (void)stop;
+@@ -406,8 +409,8 @@ static float manxPadBindingValue(GCExtendedGamepad *pad, ManxPadBinding binding)
+     if (!_foreground || _settingsOpen) return;
+     int discrete = pad ? ((int)pad.dpad.right.isPressed - (int)pad.dpad.left.isPressed)
+                        : (!!(_held & 2) - !!(_held & 1));
+-    double stick = !pad || _steeringBinding == 2 ? 0 :
+-        (_steeringBinding == 1 ? pad.rightThumbstick.xAxis.value : pad.leftThumbstick.xAxis.value);
++    const double leftStick = pad ? pad.leftThumbstick.xAxis.value : 0;
++    const double rightStick = pad && _steeringBinding == 1 ? pad.rightThumbstick.xAxis.value : 0;
+     double tilt = 0;
+     BOOL haveTilt = NO;
+     CMDeviceMotion *sample = _motion.deviceMotion;
+@@ -425,7 +428,7 @@ static float manxPadBindingValue(GCExtendedGamepad *pad, ManxPadBinding binding)
+         tilt = copysign(fmin(1, fmax(0, fabs(delta) - 1.5) / 13.5), delta);
+         haveTilt = YES;
+     }
+-    const double lean = manx_choose_lean(discrete, stick, tilt, haveTilt);
++    const double lean = manx_choose_lean(leftStick, discrete, rightStick, tilt, haveTilt);
+     ManxInput input = {
+         .gas = pad ? lround(255 * manxPadBindingValue(pad, _bindings[0])) : (_held & 8 ? 255 : 0),
+         .brake = pad ? lround(255 * manxPadBindingValue(pad, _bindings[1])) : (_held & 4 ? 255 : 0),
+diff --git a/tests/headless/test_manx_input_policy.c b/tests/headless/test_manx_input_policy.c
+index 58871be..58da9fd 100644
+--- a/tests/headless/test_manx_input_policy.c
++++ b/tests/headless/test_manx_input_policy.c
+@@ -3,12 +3,18 @@
+ 
+ int main(void)
+ {
+-    assert(manx_choose_lean(-1, 0.9, 1.0, 1) == -1.0);
+-    assert(manx_choose_lean(1, -0.9, -1.0, 1) == 1.0);
+-    assert(manx_choose_lean(0, -0.7, 0.4, 1) == -0.7);
+-    assert(manx_choose_lean(0, 0.08, -0.9, 1) == -0.9);
+-    assert(manx_choose_lean(0, 0.08, 0.95, 0) == 0.08);
+-    assert(manx_choose_lean(0, NAN, NAN, 0) == 0.0);
++    assert(manx_choose_lean(-0.7, 1, 0.9, 1.0, 1) == -0.7);
++    assert(manx_choose_lean(0.7, -1, -0.9, -1.0, 0) == 0.7);
++    assert(manx_choose_lean(0.15, -1, -0.9, -1.0, 1) == 0.15);
++    assert(manx_choose_lean(-0.15, 1, 0.9, 1.0, 0) == -0.15);
++    assert(manx_choose_lean(0.1499, -1, 0.9, 1.0, 1) == -1.0);
++    assert(manx_choose_lean(0.08, 0, -0.8, 0.9, 1) == -0.8);
++    assert(manx_choose_lean(0.08, 0, -0.1499, 0.95, 1) == 0.95);
++    assert(manx_choose_lean(0.08, 0, -0.1499, 0.95, 0) == 0.0);
++    assert(manx_choose_lean(NAN, 0, -0.8, NAN, 0) == -0.8);
++    assert(manx_choose_lean(INFINITY, 0, NAN, -3.0, 1) == -1.0);
++    assert(manx_choose_lean(2.0, -1, 0.9, NAN, 1) == 1.0);
++    assert(manx_choose_lean(NAN, 0, NAN, NAN, 1) == 0.0);
+     assert(manx_bank_byte(0) == 128);
+     assert(manx_bank_byte(-1) == 255);
+     assert(manx_bank_byte(1) == 1);
