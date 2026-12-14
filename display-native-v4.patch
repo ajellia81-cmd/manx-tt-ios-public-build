@@ -1,0 +1,1016 @@
+--- a/include/model2recomp/video.h
++++ b/include/model2recomp/video.h
+@@ -84,6 +84,17 @@
+ unsigned video_get_frame_width(void);
+ unsigned video_get_frame_height(void);
+ 
++/* Render at the real drawable size when a host supplies a bounded landscape
++ * extent. Original-aspect modes fit inside that extent without stretching. */
++enum { MODEL2_NATIVE_MAX_W = 3072, MODEL2_NATIVE_MAX_H = 1440 };
++typedef bool (*model2_native_target_fn)(unsigned *width, unsigned *height);
++void geo_set_native_target_provider(model2_native_target_fn provider);
++bool geo_native_target_configured(void);
++bool geo_frame_is_native(void);
++unsigned geo_frame_width(void);
++unsigned geo_frame_height(void);
++bool video_has_native_capacity(void);
++
+ 
+ const uint8_t *geo_get_gamma(void);
+ 
+--- a/src/geometry.c
++++ b/src/geometry.c
+@@ -42,6 +42,40 @@
+ static bool (*s_wide_detector)(void);
+ void geo_set_wide_scene_detector(bool (*detector)(void)) { s_wide_detector = detector; }
+ static int s_render_side_pad, s_destmap_pitch;
++static model2_native_target_fn s_native_provider;
++static bool s_native_memory, s_native_parsed, s_native_rendered;
++static unsigned s_parse_width, s_parse_height, s_render_width, s_render_height;
++static float s_render_scale, s_render_x_origin;
++static uint8_t s_native_checker_x[MODEL2_NATIVE_MAX_W], s_native_checker_y[MODEL2_NATIVE_MAX_H];
++
++void geo_set_native_target_provider(model2_native_target_fn provider) { s_native_provider = provider; }
++bool geo_native_target_configured(void) { return s_native_provider != NULL; }
++bool geo_frame_is_native(void) { return s_native_rendered; }
++unsigned geo_frame_width(void) { return s_render_width; }
++unsigned geo_frame_height(void) { return s_render_height; }
++
++static void select_render_extent(void)
++{
++    unsigned w = 0, h = 0;
++    s_native_parsed = s_native_memory && video_has_native_capacity() && s_native_provider &&
++                      s_native_provider(&w, &h) && w >= 992 && h >= 768 &&
++                      w <= MODEL2_NATIVE_MAX_W && h <= MODEL2_NATIVE_MAX_H &&
++                      w * FB_HEIGHT >= h * FB_WIDTH;
++    if (s_native_parsed) {
++        s_parse_height = h;
++        s_parse_width = s_wide_parsed ? w : (FB_WIDTH * h + FB_HEIGHT / 2) / FB_HEIGHT;
++    } else {
++        s_parse_height = FB_HEIGHT * s_raster_scale;
++        s_parse_width = (FB_WIDTH + (s_wide_parsed ? 2 * MODEL2_WIDE_PAD : 0)) * s_raster_scale;
++    }
++}
++
++static float wide_margin(void)
++{
++    if (!s_wide_parsed) return 0.0f;
++    return s_native_parsed ? ((float)s_parse_width * FB_HEIGHT / s_parse_height - FB_WIDTH) * 0.5f
++                           : (float)MODEL2_WIDE_PAD;
++}
+ void geo_enable_experimental_wide(bool enable) {
+     s_wide_enabled = enable;
+     s_wide_requested = false;
+@@ -528,8 +562,8 @@
+             if (s_wide_parsed &&
+                 raster->viewport[0] + xoff <= 8 &&
+                 raster->viewport[2] + xoff >= FB_WIDTH - 8) {
+-                left += MODEL2_WIDE_PAD;
+-                right += MODEL2_WIDE_PAD;
++                left += wide_margin();
++                right += wide_margin();
+             }
+             float top    = (float)(raster->viewport[3] - raster->center[i][1]);
+             float bottom = (float)(raster->center[i][1] - raster->viewport[1]);
+@@ -1109,6 +1143,7 @@
+     g_geo_parses++;
+ 
+     s_wide_parsed = s_wide_enabled && (s_wide_detector ? s_wide_detector() : s_wide_requested);
++    select_render_extent();
+     geo_frame_start();
+ 
+     while (!end_code && shas(&in, 1) && op_count++ < 0x8000) {
+@@ -1388,14 +1423,19 @@
+ 
+     /* Evaluate geometry coverage and perspective-correct UV at each host
+      * sample, rather than scaling a completed 496x384 3D surface. */
+-    const int scale = (int)s_raster_scale;
+-    const float ax = a->x * scale, ay = a->y * scale;
+-    const float bx = b->x * scale, by = b->y * scale;
+-    const float cx = c->x * scale, cy = c->y * scale;
+-    int min_x = (int)floorf(fminf(fminf(ax, bx), cx));
+-    int max_x = (int)ceilf (fmaxf(fmaxf(ax, bx), cx));
+-    int min_y = (int)floorf(fminf(fminf(ay, by), cy));
+-    int max_y = (int)ceilf (fmaxf(fmaxf(ay, by), cy));
++    const float scale = s_render_scale, origin = s_render_x_origin;
++    const float ax = a->x * scale + origin, ay = a->y * scale;
++    const float bx = b->x * scale + origin, by = b->y * scale;
++    const float cx = c->x * scale + origin, cy = c->y * scale;
++    if (!isfinite(ax) || !isfinite(ay) || !isfinite(bx) ||
++        !isfinite(by) || !isfinite(cx) || !isfinite(cy))
++        return;
++    /* Restrict float-to-int conversion even if ROM geometry projects far
++     * beyond the screen; extremely large finite coordinates are possible. */
++    int min_x = (int)floorf(fmaxf(0.0f, fminf(s_render_width, fminf(fminf(ax, bx), cx))));
++    int max_x = (int)ceilf (fmaxf(0.0f, fminf(s_render_width, fmaxf(fmaxf(ax, bx), cx))));
++    int min_y = (int)floorf(fmaxf(0.0f, fminf(s_render_height, fminf(fminf(ay, by), cy))));
++    int max_y = (int)ceilf (fmaxf(0.0f, fminf(s_render_height, fmaxf(fmaxf(ay, by), cy))));
+ 
+     /* The viewport is in the projected space, y measured from the bottom. */
+     int xoff, yoff;
+@@ -1406,26 +1446,19 @@
+      * draws nothing. */
+     int vx0 = viewport[0] + xoff, vx1 = viewport[2] + xoff + 1;
+     int vy0 = (384 - viewport[3]) + yoff, vy1 = (384 - viewport[1]) + yoff + 1;
+-    const int frame_width = FB_WIDTH + 2 * s_render_side_pad;
+-    const bool extend_window = s_render_side_pad && vx0 <= 8 && vx1 >= FB_WIDTH - 7;
+-    if (extend_window) {
+-        vx0 = 0;
+-        vx1 = frame_width;
+-    } else {
+-        vx0 += s_render_side_pad;
+-        vx1 += s_render_side_pad;
++    const bool extend_window = s_wide_parsed && vx0 <= 8 && vx1 >= FB_WIDTH - 7;
++    if (!extend_window) {
++        const float clip_left = (vx0 + s_render_side_pad) * scale + origin;
++        const float clip_right = (vx1 + s_render_side_pad) * scale + origin;
++        vx0 = (int)ceilf(clip_left - 0.5f);
++        vx1 = (int)ceilf(clip_right - 0.5f);
++        if (min_x < vx0) min_x = vx0;
++        if (max_x > vx1) max_x = vx1;
+     }
+-
+-    vx0 *= scale; vx1 *= scale;
+-    vy0 *= scale; vy1 *= scale;
+-    if (min_x < vx0) min_x = vx0;
++    vy0 = (int)ceilf(vy0 * scale - 0.5f);
++    vy1 = (int)ceilf(vy1 * scale - 0.5f);
+     if (min_y < vy0) min_y = vy0;
+-    if (max_x > vx1) max_x = vx1;
+     if (max_y > vy1) max_y = vy1;
+-    if (min_x < 0) min_x = 0;
+-    if (min_y < 0) min_y = 0;
+-    if (max_x > frame_width * scale)  max_x = frame_width * scale;
+-    if (max_y > FB_HEIGHT * scale) max_y = FB_HEIGHT * scale;
+     if (min_x >= max_x || min_y >= max_y) return;
+ 
+     float area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+@@ -1444,6 +1477,9 @@
+         uint32_t *row = fb + (size_t)y * s_destmap_pitch;
+ 
+         for (int x = min_x; x < max_x; x++) {
++            /* Opaque winners never change. Reject them before interpolation. */
++            if (row[x])
++                continue;
+             float px = (float)x + 0.5f;
+ 
+             /* Barycentric weights: w1 and w2 for b and c, the rest for a. */
+@@ -1454,11 +1490,12 @@
+                 continue;
+ 
+             /* The checkerboard leaves every other pixel of the grid alone. */
+-            if (sh->checker && !(((x >> (scale - 1)) ^ s_render_side_pad ^ (y >> (scale - 1))) & 1))
+-                continue;
+-
+-            if (row[x])
+-                continue;       /* already covered by nearer geometry */
++            if (sh->checker) {
++                const unsigned parity = s_native_rendered ?
++                    s_native_checker_x[x] ^ s_native_checker_y[y] :
++                    (unsigned)((x >> (s_raster_scale - 1)) ^ s_render_side_pad ^ (y >> (s_raster_scale - 1)));
++                if (!(parity & 1)) continue;
++            }
+ 
+             if (!sh->textured) {
+                 row[x] = flat | 0xFF000000u;
+@@ -1635,8 +1672,22 @@
+     if (s_render_done)
+         return;
+ 
+-    s_render_side_pad = s_wide_parsed ? MODEL2_WIDE_PAD : 0;
+-    memset(s_destmap, 0, (size_t)s_destmap_pitch * FB_HEIGHT * s_raster_scale * sizeof(uint32_t));
++    s_render_side_pad = s_wide_parsed && !s_native_parsed ? MODEL2_WIDE_PAD : 0;
++    const bool recalc_parity = s_native_parsed &&
++        (!s_native_rendered || s_render_width != s_parse_width || s_render_height != s_parse_height);
++    s_native_rendered = s_native_parsed;
++    s_render_width = s_parse_width;
++    s_render_height = s_parse_height;
++    s_render_scale = (float)s_render_height / FB_HEIGHT;
++    s_render_x_origin = s_native_rendered ? (s_render_width - FB_WIDTH * s_render_scale) * 0.5f : 0.0f;
++    if (recalc_parity) {
++        for (unsigned x = 0; x < s_render_width; ++x)
++            s_native_checker_x[x] = (unsigned)(int)floorf((x + 0.5f - s_render_x_origin) / s_render_scale) & 1u;
++        for (unsigned y = 0; y < s_render_height; ++y)
++            s_native_checker_y[y] = (unsigned)(int)floorf((y + 0.5f) / s_render_scale) & 1u;
++    }
++    for (unsigned y = 0; y < s_render_height; ++y)
++        memset(s_destmap + (size_t)y * s_destmap_pitch, 0, (size_t)s_render_width * sizeof(uint32_t));
+ 
+     if (raster->poly_list_index == 0)
+         return;
+@@ -1726,10 +1777,24 @@
+     }
+ 
+     s_raster_scale = video_get_internal_scale();
+-    s_destmap_pitch = (FB_STRIDE + (s_wide_enabled ? 2 * MODEL2_WIDE_PAD : 0)) * s_raster_scale;
+-    s_wide_parsed = false;
++    s_native_memory = false;
++    if (s_native_provider && video_has_native_capacity()) {
++        s_destmap = (uint32_t *)calloc((size_t)MODEL2_NATIVE_MAX_W * MODEL2_NATIVE_MAX_H, sizeof(uint32_t));
++        if (s_destmap) {
++            s_native_memory = true;
++            s_destmap_pitch = MODEL2_NATIVE_MAX_W;
++        }
++    }
++    if (!s_native_memory) {
++        s_destmap_pitch = (FB_STRIDE + (s_wide_enabled ? 2 * MODEL2_WIDE_PAD : 0)) * s_raster_scale;
++        s_destmap = (uint32_t *)calloc((size_t)s_destmap_pitch * FB_HEIGHT * s_raster_scale, sizeof(uint32_t));
++    }
++    s_wide_parsed = s_native_parsed = s_native_rendered = false;
+     s_render_side_pad = 0;
+-    s_destmap = (uint32_t *)calloc((size_t)s_destmap_pitch * FB_HEIGHT * s_raster_scale, sizeof(uint32_t));
++    s_render_width = s_parse_width = FB_WIDTH * s_raster_scale;
++    s_render_height = s_parse_height = FB_HEIGHT * s_raster_scale;
++    s_render_scale = (float)s_raster_scale;
++    s_render_x_origin = 0.0f;
+     s_raster->poly_list = (polygon_t *)calloc(MAX_POLYGONS, sizeof(polygon_t));
+     if (!s_raster->poly_list || !s_destmap) {
+         fprintf(stderr, "[geo] Out of memory for the polygon list\n");
+--- a/src/video.c
++++ b/src/video.c
+@@ -42,17 +42,28 @@
+ 
+ #define FB_WIDTH  496
+ #define FB_HEIGHT 384
+-static unsigned s_frame_width, s_center_pad;
++static unsigned s_frame_width, s_frame_height, s_center_pad;
++static bool s_native_capacity, s_frame_native;
++static unsigned s_native_x_edge[FB_WIDTH + 1], s_native_y_edge[FB_HEIGHT + 1];
++bool video_has_native_capacity(void) { return s_native_capacity; }
+ unsigned video_get_frame_width(void) { return s_frame_width; }
+-unsigned video_get_frame_height(void) { return FB_HEIGHT * s_internal_scale; }
++unsigned video_get_frame_height(void) { return s_frame_height; }
+ 
+ void video_init(void)
+ {
+     s_internal_scale = s_requested_scale;
+     s_center_pad = 0;
+     s_frame_width = FB_WIDTH * s_internal_scale;
+-    const unsigned capacity = FB_WIDTH + (geo_experimental_wide_enabled() ? 2 * MODEL2_WIDE_PAD : 0);
+-    s_framebuffer = (uint8_t *)calloc(1, capacity * FB_HEIGHT * 4 * s_internal_scale * s_internal_scale);
++    s_frame_height = FB_HEIGHT * s_internal_scale;
++    s_frame_native = s_native_capacity = false;
++    if (geo_native_target_configured()) {
++        s_framebuffer = (uint8_t *)calloc((size_t)MODEL2_NATIVE_MAX_W * MODEL2_NATIVE_MAX_H, 4);
++        s_native_capacity = s_framebuffer != NULL;
++    }
++    if (!s_native_capacity) {
++        const unsigned capacity = FB_WIDTH + (geo_experimental_wide_enabled() ? 2 * MODEL2_WIDE_PAD : 0);
++        s_framebuffer = (uint8_t *)calloc(1, capacity * FB_HEIGHT * 4 * s_internal_scale * s_internal_scale);
++    }
+     s_fbvramA      = (uint16_t *)calloc(1, 512 * 400 * 2);
+     s_fbvramB      = (uint16_t *)calloc(1, 512 * 400 * 2);
+     s_textureram0  = (uint32_t *)calloc(1, 0x200000);  /* 2MB */
+@@ -503,7 +514,8 @@
+         int tile_row = src_y >> 3;
+         int fine_y = src_y & 7;
+         const size_t stride = s_frame_width;
+-        uint32_t *dst_row = (uint32_t *)s_framebuffer + (size_t)y * s_internal_scale * stride + s_center_pad;
++        const unsigned first_y = s_frame_native ? s_native_y_edge[y] : y * s_internal_scale;
++        uint32_t *dst_row = (uint32_t *)s_framebuffer + (size_t)first_y * stride + s_center_pad;
+ 
+         for (int x = x0; x < x1; x++) {
+             if (win >= 0) {
+@@ -529,12 +541,23 @@
+ 
+             uint32_t pal_index = (((name >> 7) & 0xFF) * 16u + pen) & 0x1FFF;
+             const uint32_t pixel = palette_rgbx(s_palram[pal_index]);
+-            uint32_t *dst = dst_row + x * s_internal_scale;
+-            dst[0] = pixel;
+-            if (s_internal_scale == 2) {
+-                dst[1] = pixel;
+-                dst[stride] = pixel;
+-                dst[stride + 1] = pixel;
++            if (s_frame_native) {
++                /* Replicate authored tile texels to screen sample boundaries,
++                 * independently of geometry sampling. X and Y use the same
++                 * scale, so circles/text preserve their authored shapes. */
++                const unsigned first_x = s_native_x_edge[x], last_x = s_native_x_edge[x + 1];
++                for (unsigned yy = first_y; yy < s_native_y_edge[y + 1]; ++yy) {
++                    uint32_t *row = dst_row + (size_t)(yy - first_y) * stride;
++                    for (unsigned xx = first_x; xx < last_x; ++xx) row[xx] = pixel;
++                }
++            } else {
++                uint32_t *dst = dst_row + x * s_internal_scale;
++                dst[0] = pixel;
++                if (s_internal_scale == 2) {
++                    dst[1] = pixel;
++                    dst[stride] = pixel;
++                    dst[stride + 1] = pixel;
++                }
+             }
+ 
+             /* MODEL2_PROBE=x,y: which tile put this pixel here, and why. */
+@@ -618,20 +641,42 @@
+ {
+     if (!s_framebuffer) return;
+ 
+-    const unsigned pad = (unsigned)geo_frame_side_pad() * s_internal_scale;
+-    const unsigned width = FB_WIDTH * s_internal_scale + 2 * pad;
+-    if (width != s_frame_width) {
+-        memset(s_framebuffer, 0, (size_t)width * video_get_frame_height() * 4);
++    const unsigned width = geo_frame_width(), height = geo_frame_height();
++    if (width == 0 || height == 0) return;
++    const bool native = geo_frame_is_native();
++    if (width != s_frame_width || height != s_frame_height || native != s_frame_native) {
++        memset(s_framebuffer, 0, (size_t)width * height * 4);
+         s_frame_width = width;
+-        s_center_pad = pad;
++        s_frame_height = height;
++        s_frame_native = native;
++        s_center_pad = native ? 0 : (unsigned)geo_frame_side_pad() * s_internal_scale;
++        if (native) {
++            /* Exact integer form of ceil(position - 0.5) for square physical
++             * samples, centered in an arbitrary supported drawable width. */
++            const int denominator = 2 * FB_HEIGHT;
++            const int side2 = (int)width * FB_HEIGHT - FB_WIDTH * (int)height;
++            for (int x = 0; x <= FB_WIDTH; ++x) {
++                const int numerator = side2 + 2 * x * (int)height - FB_HEIGHT;
++                s_native_x_edge[x] = numerator <= 0 ? 0 :
++                    (unsigned)((numerator + denominator - 1) / denominator);
++                if (s_native_x_edge[x] > width) s_native_x_edge[x] = width;
++            }
++            for (int y = 0; y <= FB_HEIGHT; ++y) {
++                const int numerator = 2 * y * (int)height - FB_HEIGHT;
++                s_native_y_edge[y] = numerator <= 0 ? 0 :
++                    (unsigned)((numerator + denominator - 1) / denominator);
++            }
++        }
+     }
+     /* The board supplies no tile data outside its authored viewport. Clear
+      * the extended sides every field rather than leaking last frame there. */
+-    if (pad) {
+-        for (unsigned y = 0; y < video_get_frame_height(); ++y) {
++    const unsigned tile_left = native ? s_native_x_edge[0] : s_center_pad;
++    const unsigned tile_end = native ? s_native_x_edge[FB_WIDTH] : width - s_center_pad;
++    if (tile_left || tile_end != width) {
++        for (unsigned y = 0; y < height; ++y) {
+             uint8_t *row = s_framebuffer + (size_t)y * width * 4;
+-            memset(row, 0, (size_t)pad * 4);
+-            memset(row + (width - pad) * 4, 0, (size_t)pad * 4);
++            memset(row, 0, (size_t)tile_left * 4);
++            memset(row + tile_end * 4, 0, (size_t)(width - tile_end) * 4);
+         }
+     }
+ 
+--- a/ports/manx_ios/native/NativePlatform.h
++++ b/ports/manx_ios/native/NativePlatform.h
+@@ -3,12 +3,14 @@
+ #include <stdint.h>
+ #include "model2recomp/video.h"
+ 
+-enum { ManxRenderScale = 2, ManxWidth = 496 * ManxRenderScale, ManxHeight = 384 * ManxRenderScale, ManxWideWidth = ManxWidth + 2 * MODEL2_WIDE_PAD * ManxRenderScale, ManxFrameBytes = ManxWideWidth * ManxHeight * 4 };
++enum { ManxRenderScale = 2, ManxWidth = 496 * ManxRenderScale, ManxHeight = 384 * ManxRenderScale, ManxWideWidth = ManxWidth + 2 * MODEL2_WIDE_PAD * ManxRenderScale, ManxFrameBytes = MODEL2_NATIVE_MAX_W * MODEL2_NATIVE_MAX_H * 4 };
+ typedef struct { uint8_t gas, brake, steering; bool coin, start; } ManxInput;
+ 
+ void manx_host_set_active(bool active);
+ void manx_host_set_input(ManxInput input);
+-bool manx_host_copy_frame(uint8_t *frame, int *width);
++typedef struct { int width, height; bool native; uint64_t sequence; } ManxFrame;
++bool manx_host_copy_frame(uint8_t *frame, ManxFrame *info);
++void manx_host_set_native_target(unsigned width, unsigned height);
+ void manx_host_set_race_wide(bool enabled);
+ void manx_host_request_stop(void);
+ int manx_host_run(const char *rom_path);
+--- a/ports/manx_ios/native/NativePlatform.c
++++ b/ports/manx_ios/native/NativePlatform.c
+@@ -19,7 +19,21 @@
+ static ManxInput input = {.steering = 128};
+ static ManxInput boardInput;
+ static uint8_t frame[ManxFrameBytes];
+-static int frameWidth;
++static ManxFrame frameInfo;
++static unsigned targetWidth, targetHeight;
++void manx_host_set_native_target(unsigned width, unsigned height) {
++    pthread_mutex_lock(&lock);
++    targetWidth = width;
++    targetHeight = height;
++    pthread_mutex_unlock(&lock);
++}
++static bool get_native_target(unsigned *width, unsigned *height) {
++    pthread_mutex_lock(&lock);
++    *width = targetWidth;
++    *height = targetHeight;
++    pthread_mutex_unlock(&lock);
++    return *width && *height;
++}
+ static atomic_bool raceWide;
+ void manx_host_set_race_wide(bool enabled) {
+     atomic_store_explicit(&raceWide, enabled, memory_order_relaxed);
+@@ -72,13 +86,13 @@
+     pthread_mutex_unlock(&lock);
+ }
+ 
+-bool manx_host_copy_frame(uint8_t *destination, int *width)
++bool manx_host_copy_frame(uint8_t *destination, ManxFrame *info)
+ {
+     pthread_mutex_lock(&lock);
+     bool available = ready;
+     if (available) {
+-        *width = frameWidth;
+-        memcpy(destination, frame, (size_t)frameWidth * ManxHeight * 4);
++        *info = frameInfo;
++        memcpy(destination, frame, (size_t)info->width * info->height * 4);
+     }
+     pthread_mutex_unlock(&lock);
+     return available;
+@@ -139,11 +153,12 @@
+ 
+ void platform_present_frame(const uint8_t *pixels, int width, int height)
+ {
+-    if (!pixels || (width != ManxWidth && width != ManxWideWidth) || height != ManxHeight)
++    if (!pixels || width < 1 || width > MODEL2_NATIVE_MAX_W ||
++        height < 1 || height > MODEL2_NATIVE_MAX_H)
+         return;
+     pthread_mutex_lock(&lock);
+     if (active && !stopped) {
+-        frameWidth = width;
++        frameInfo = (ManxFrame){width, height, geo_frame_is_native(), frameInfo.sequence + 1};
+         memcpy(frame, pixels, (size_t)width * height * 4);
+         ready = true;
+     }
+@@ -174,6 +189,7 @@
+     video_set_internal_scale(ManxRenderScale);
+     geo_enable_experimental_wide(true);
+     geo_set_wide_scene_detector(detect_race_wide);
++    geo_set_native_target_provider(get_native_target);
+     int status = manx_corpus_main(4, arguments);
+     copro_set_shared_geometry_sync(false);
+     return status;
+--- a/ports/manx_ios/native/NativeMain.m
++++ b/ports/manx_ios/native/NativeMain.m
+@@ -7,23 +7,56 @@
+ #import "ManxAudioOutput.h"
+ #import "ManxInputPolicy.h"
+ 
++typedef NS_ENUM(NSInteger, ManxPadBinding) {
++    ManxBindA, ManxBindB, ManxBindX, ManxBindY, ManxBindL1, ManxBindR1,
++    ManxBindL2, ManxBindR2, ManxBindOptions, ManxBindStart, ManxBindStartOrA,
++    ManxBindCount
++};
++
++static float manxPadBindingValue(GCExtendedGamepad *pad, ManxPadBinding binding)
++{
++    GCControllerButtonInput *button = nil;
++    switch (binding) {
++        case ManxBindA: button = pad.buttonA; break;
++        case ManxBindB: button = pad.buttonB; break;
++        case ManxBindX: button = pad.buttonX; break;
++        case ManxBindY: button = pad.buttonY; break;
++        case ManxBindL1: button = pad.leftShoulder; break;
++        case ManxBindR1: button = pad.rightShoulder; break;
++        case ManxBindL2: button = pad.leftTrigger; break;
++        case ManxBindR2: button = pad.rightTrigger; break;
++        case ManxBindOptions: button = pad.buttonOptions; break;
++        case ManxBindStart: button = pad.buttonMenu; break;
++        case ManxBindStartOrA: return (pad.buttonMenu.isPressed || pad.buttonA.isPressed) ? 1.0f : 0.0f;
++        default: return 0;
++    }
++    return fminf(1.0f, fmaxf(0.0f, button.value));
++}
++
+ @interface ManxController : UIViewController <MTKViewDelegate>
+ @end
+ 
+ @implementation ManxController {
+     id<MTLCommandQueue> _commands;
+     id<MTLRenderPipelineState> _pipeline;
+-    id<MTLTexture> _frameTexture, _wideFrameTexture;
++    id<MTLTexture> _frameTexture, _wideFrameTexture, _nativeTexture;
+     id<MTLCommandBuffer> _frameInFlight;
+     ManxAudioOutput *_audio;
+     NSMutableData *_bytes;
+     UIStackView *_touch;
+     UIButton *_settingsButton;
++    UILabel *_fpsLabel;
+     CMMotionManager *_motion;
+     double _neutral;
+     NSInteger _orientation;
+     BOOL _centered, _motionEnabled, _guideWasPressed;
+-    BOOL _foreground, _settingsOpen, _smoothDisplay, _raceWide;
++    BOOL _foreground, _settingsOpen, _smoothDisplay, _raceWide, _nativeRequested;
++    BOOL _nativeTextureUnavailable, _showFPS, _gameEnded, _quitRequested;
++    NSInteger _bindings[4], _steeringBinding;
++    uint64_t _lastFPSSampleSequence;
++    unsigned _fpsWindowFrames;
++    double _fpsWindowStart;
++    ManxFrame _shownFrame;
+     unsigned _held;
+ }
+ 
+@@ -32,6 +65,7 @@
+     view.colorPixelFormat = MTLPixelFormatBGRA8Unorm;
+     view.clearColor = MTLClearColorMake(0, 0, 0, 1);
+     view.preferredFramesPerSecond = 60;
++    view.autoResizeDrawable = NO;
+     view.delegate = self;
+     _commands = [view.device newCommandQueue];
+     id<MTLLibrary> library = [view.device newDefaultLibrary];
+@@ -45,10 +79,16 @@
+     _motion = [CMMotionManager new];
+     _motion.deviceMotionUpdateInterval = 0.01;
+     NSUserDefaults *settings = NSUserDefaults.standardUserDefaults;
+-    [settings registerDefaults:@{@"manx.motion": @YES, @"manx.smoothDisplay": @NO, @"manx.raceWide": @NO}];
++    [settings registerDefaults:@{@"manx.motion": @YES, @"manx.smoothDisplay": @NO, @"manx.raceWide": @YES, @"manx.nativePixels": @YES}];
+     _motionEnabled = [settings boolForKey:@"manx.motion"];
+     _smoothDisplay = [settings boolForKey:@"manx.smoothDisplay"];
+     _raceWide = [settings boolForKey:@"manx.raceWide"];
++    _nativeRequested = [settings boolForKey:@"manx.nativePixels"];
++    [settings registerDefaults:@{@"manx.fps": @NO, @"manx.bind.gas": @(ManxBindR2),
++        @"manx.bind.brake": @(ManxBindL2), @"manx.bind.coin": @(ManxBindOptions),
++        @"manx.bind.start": @(ManxBindStartOrA), @"manx.bind.steering": @0}];
++    _showFPS = [settings boolForKey:@"manx.fps"];
++    [self loadControllerMappings];
+     manx_host_set_race_wide(_raceWide);
+     MTLTextureDescriptor *texture = [MTLTextureDescriptor
+         texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:ManxWidth height:ManxHeight mipmapped:NO];
+@@ -81,6 +121,15 @@
+     [_settingsButton addTarget:self action:@selector(openSettings) forControlEvents:UIControlEventTouchUpInside];
+     _settingsButton.translatesAutoresizingMaskIntoConstraints = NO;
+     [view addSubview:_settingsButton];
++    _fpsLabel = [UILabel new];
++    _fpsLabel.translatesAutoresizingMaskIntoConstraints = NO;
++    _fpsLabel.textColor = UIColor.whiteColor;
++    _fpsLabel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.68];
++    _fpsLabel.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightSemibold];
++    _fpsLabel.text = @"  — FPS  ";
++    _fpsLabel.hidden = !_showFPS;
++    _fpsLabel.accessibilityLabel = @"실제 표시 프레임레이트";
++    [view addSubview:_fpsLabel];
+     UILayoutGuide *safe = view.safeAreaLayoutGuide;
+     [NSLayoutConstraint activateConstraints:@[
+         [_touch.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:12],
+@@ -88,7 +137,9 @@
+         [_touch.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12],
+         [_touch.heightAnchor constraintEqualToConstant:52],
+         [_settingsButton.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8],
+-        [_settingsButton.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-8]
++        [_settingsButton.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-8],
++        [_fpsLabel.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8],
++        [_fpsLabel.trailingAnchor constraintEqualToAnchor:_settingsButton.leadingAnchor constant:-8]
+     ]];
+ }
+ 
+@@ -101,6 +152,7 @@
+     [center addObserver:self selector:@selector(appWillResignActive:) name:UIApplicationWillResignActiveNotification object:nil];
+     if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive)
+         [self resume];
++    [self publishDrawableTarget:((MTKView *)self.view).drawableSize];
+     NSURL *inside = [NSBundle.mainBundle URLForResource:@"manxtt" withExtension:nil];
+     NSURL *documents = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
+     NSURL *data = inside ?: [documents URLByAppendingPathComponent:@"manxtt" isDirectory:YES];
+@@ -108,8 +160,18 @@
+         int result = manx_host_run(data.fileSystemRepresentation);
+         dispatch_async(dispatch_get_main_queue(), ^{
+             [self->_audio detach];
++            self->_gameEnded = YES;
+             [self pause];
+-            if (result) {
++            self->_settingsButton.hidden = YES;
++            self->_touch.hidden = YES;
++            self->_fpsLabel.hidden = YES;
++            if (self->_quitRequested) {
++                UIAlertController *done = [UIAlertController alertControllerWithTitle:@"게임 종료"
++                    message:@"게임을 정상적으로 종료했습니다. 다시 하려면 앱을 닫았다가 열어 주세요."
++                    preferredStyle:UIAlertControllerStyleAlert];
++                [done addAction:[UIAlertAction actionWithTitle:@"확인" style:UIAlertActionStyleDefault handler:nil]];
++                [self presentViewController:done animated:YES completion:nil];
++            } else if (result) {
+                 UIAlertController *error = [UIAlertController alertControllerWithTitle:@"게임 시작 실패"
+                     message:@"Rev D Twin 입력과 사운드 파일을 확인해 주세요." preferredStyle:UIAlertControllerStyleAlert];
+                 [error addAction:[UIAlertAction actionWithTitle:@"확인" style:UIAlertActionStyleCancel handler:nil]];
+@@ -132,17 +194,24 @@
+     _held = 0;
+     _centered = NO;
+     [self syncMotion];
+-    manx_host_set_active(_foreground);
++    [_audio setGameplayPaused:NO];
++    manx_host_set_active(_foreground && !_gameEnded && !_quitRequested);
+ }
+ - (void)openSettings {
+-    if (_settingsOpen || !_foreground || self.presentedViewController || !self.view.window) return;
++    if (_settingsOpen || !_foreground || _gameEnded || _quitRequested || self.presentedViewController || !self.view.window) return;
+     _settingsOpen = YES;
+     _held = 0;
+     manx_host_set_input((ManxInput){.steering = 128});
+     manx_host_set_active(false);
++    [_audio setGameplayPaused:YES];
++    [self resetFPSReading];
+     [self syncMotion];
++    NSString *mode = _shownFrame.width ? [NSString stringWithFormat:@"%@ · %d×%d",
++        _shownFrame.native ? @"실제 기기 픽셀 렌더링" : @"2× 내부 렌더링", _shownFrame.width, _shownFrame.height] : @"렌더링 대기";
++    if (_nativeRequested && !_shownFrame.native && _shownFrame.width)
++        mode = [mode stringByAppendingString:@" (기기 해상도 미적용)"];
+     UIAlertController *menu = [UIAlertController alertControllerWithTitle:@"리컴프 설정"
+-        message:@"기울기 조향 · 방향키/왼쪽 스틱 우선 · R2 가속 / L2 브레이크 · Start 또는 A 확정"
++        message:[@"컨트롤러·화면 설정\n" stringByAppendingString:mode]
+         preferredStyle:UIAlertControllerStyleAlert];
+     typeof(self) __weak weakSelf = self;
+     [menu addAction:[UIAlertAction actionWithTitle:(_motionEnabled ? @"기울기 조향 끄기" : @"기울기 조향 켜기")
+@@ -163,6 +232,16 @@
+         [NSUserDefaults.standardUserDefaults setBool:owner->_smoothDisplay forKey:@"manx.smoothDisplay"];
+         [owner closeSettings];
+     }]];
++    [menu addAction:[UIAlertAction actionWithTitle:(_nativeRequested ? @"2× 해상도로 전환" : @"실제 기기 해상도로 전환")
++        style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
++        typeof(self) owner = weakSelf;
++        if (!owner) return;
++        owner->_nativeRequested = !owner->_nativeRequested;
++        owner->_nativeTextureUnavailable = NO;
++        [NSUserDefaults.standardUserDefaults setBool:owner->_nativeRequested forKey:@"manx.nativePixels"];
++        [owner publishDrawableTarget:((MTKView *)owner.view).drawableSize];
++        [owner closeSettings];
++    }]];
+     if (_wideFrameTexture) {
+         [menu addAction:[UIAlertAction actionWithTitle:(_raceWide ? @"레이스 와이드 화면 끄기" : @"레이스 와이드 화면 켜기")
+             style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+@@ -174,14 +253,133 @@
+             [owner closeSettings];
+         }]];
+     }
++    [menu addAction:[UIAlertAction actionWithTitle:(_showFPS ? @"FPS 표시 끄기" : @"FPS 표시 켜기")
++        style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
++        typeof(self) owner = weakSelf;
++        if (!owner) return;
++        owner->_showFPS = !owner->_showFPS;
++        owner->_fpsLabel.hidden = !owner->_showFPS;
++        [NSUserDefaults.standardUserDefaults setBool:owner->_showFPS forKey:@"manx.fps"];
++        [owner resetFPSReading];
++        [owner closeSettings];
++    }]];
++    [menu addAction:[UIAlertAction actionWithTitle:@"컨트롤러 버튼 변경" style:UIAlertActionStyleDefault
++        handler:^(__unused UIAlertAction *action) { [weakSelf afterDismissCurrentMenu:^{ [weakSelf openControllerMappings]; }]; }]];
++    [menu addAction:[UIAlertAction actionWithTitle:@"게임 종료" style:UIAlertActionStyleDestructive
++        handler:^(__unused UIAlertAction *action) { [weakSelf afterDismissCurrentMenu:^{ [weakSelf confirmCleanQuit]; }]; }]];
+     [menu addAction:[UIAlertAction actionWithTitle:@"계속" style:UIAlertActionStyleCancel
+         handler:^(__unused UIAlertAction *action) { [weakSelf closeSettings]; }]];
+     [self presentViewController:menu animated:YES completion:nil];
+ }
++- (void)afterDismissCurrentMenu:(void (^)(void))next {
++    UIViewController *shown = self.presentedViewController;
++    if (!shown) {
++        next();
++        return;
++    }
++    id<UIViewControllerTransitionCoordinator> transition = shown.transitionCoordinator;
++    if (shown.isBeingDismissed && transition &&
++        [transition animateAlongsideTransition:nil completion:^(__unused id<UIViewControllerTransitionCoordinatorContext> context) { next(); }])
++        return;
++    [shown dismissViewControllerAnimated:YES completion:next];
++}
++- (NSArray<NSString *> *)controllerMappingKeys {
++    return @[@"manx.bind.gas", @"manx.bind.brake", @"manx.bind.coin", @"manx.bind.start", @"manx.bind.steering"];
++}
++- (void)loadControllerMappings {
++    const NSInteger defaults[] = {ManxBindR2, ManxBindL2, ManxBindOptions, ManxBindStartOrA};
++    NSArray<NSString *> *keys = [self controllerMappingKeys];
++    NSUserDefaults *settings = NSUserDefaults.standardUserDefaults;
++    for (NSUInteger i = 0; i < 4; ++i) {
++        NSInteger value = [settings integerForKey:keys[i]];
++        _bindings[i] = value >= 0 && value < ManxBindCount ? value : defaults[i];
++    }
++    const NSInteger steering = [settings integerForKey:keys[4]];
++    _steeringBinding = steering >= 0 && steering < 3 ? steering : 0;
++}
++- (void)chooseMapping:(NSUInteger)action {
++    NSArray<NSString *> *actions = @[@"가속", @"브레이크", @"코인", @"시작", @"패드 조향"];
++    NSArray<NSString *> *choices = action == 4 ? @[@"왼쪽 스틱 / 방향키", @"오른쪽 스틱 / 방향키", @"방향키만"] :
++        @[@"A", @"B", @"X", @"Y", @"L1", @"R1", @"L2", @"R2", @"옵션 / Select", @"메뉴 / Start", @"A 또는 Start"];
++    NSInteger current = action == 4 ? _steeringBinding : _bindings[action];
++    UIAlertController *menu = [UIAlertController alertControllerWithTitle:actions[action]
++        message:@"가이드 버튼은 설정 열기용으로 유지됩니다." preferredStyle:UIAlertControllerStyleAlert];
++    typeof(self) __weak weakSelf = self;
++    [choices enumerateObjectsUsingBlock:^(NSString *name, NSUInteger i, BOOL *stop) {
++        (void)stop;
++        [menu addAction:[UIAlertAction actionWithTitle:((NSInteger)i == current ? [@"✓ " stringByAppendingString:name] : name)
++            style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *entry) {
++            typeof(self) owner = weakSelf;
++            if (!owner) return;
++            NSString *key = [owner controllerMappingKeys][action];
++            [NSUserDefaults.standardUserDefaults setInteger:(NSInteger)i forKey:key];
++            [owner loadControllerMappings];
++            [owner closeSettings];
++        }]];
++    }];
++    [menu addAction:[UIAlertAction actionWithTitle:@"취소" style:UIAlertActionStyleCancel
++        handler:^(__unused UIAlertAction *entry) { [weakSelf closeSettings]; }]];
++    [self presentViewController:menu animated:YES completion:nil];
++}
++- (void)openControllerMappings {
++    UIAlertController *menu = [UIAlertController alertControllerWithTitle:@"컨트롤러 버튼 변경"
++        message:nil preferredStyle:UIAlertControllerStyleAlert];
++    NSArray<NSString *> *titles = @[@"가속", @"브레이크", @"코인", @"시작", @"패드 조향"];
++    typeof(self) __weak weakSelf = self;
++    [titles enumerateObjectsUsingBlock:^(NSString *name, NSUInteger i, BOOL *stop) {
++        (void)stop;
++        [menu addAction:[UIAlertAction actionWithTitle:name style:UIAlertActionStyleDefault
++            handler:^(__unused UIAlertAction *entry) { [weakSelf afterDismissCurrentMenu:^{ [weakSelf chooseMapping:i]; }]; }]];
++    }];
++    [menu addAction:[UIAlertAction actionWithTitle:@"기본값으로 복원" style:UIAlertActionStyleDestructive
++        handler:^(__unused UIAlertAction *entry) {
++        typeof(self) owner = weakSelf;
++        if (!owner) return;
++        for (NSString *key in [owner controllerMappingKeys]) [NSUserDefaults.standardUserDefaults removeObjectForKey:key];
++        [owner loadControllerMappings];
++        [owner closeSettings];
++    }]];
++    [menu addAction:[UIAlertAction actionWithTitle:@"취소" style:UIAlertActionStyleCancel
++        handler:^(__unused UIAlertAction *entry) { [weakSelf closeSettings]; }]];
++    [self presentViewController:menu animated:YES completion:nil];
++}
++- (void)confirmCleanQuit {
++    UIAlertController *menu = [UIAlertController alertControllerWithTitle:@"게임을 종료할까요?"
++        message:@"진행 중인 레이스가 종료됩니다." preferredStyle:UIAlertControllerStyleAlert];
++    typeof(self) __weak weakSelf = self;
++    [menu addAction:[UIAlertAction actionWithTitle:@"종료" style:UIAlertActionStyleDestructive
++        handler:^(__unused UIAlertAction *action) {
++        typeof(self) owner = weakSelf;
++        if (!owner) return;
++        owner->_quitRequested = YES;
++        manx_host_request_stop();
++    }]];
++    [menu addAction:[UIAlertAction actionWithTitle:@"취소" style:UIAlertActionStyleCancel
++        handler:^(__unused UIAlertAction *action) { [weakSelf closeSettings]; }]];
++    [self presentViewController:menu animated:YES completion:nil];
++}
++- (void)resetFPSReading {
++    _fpsWindowFrames = 0;
++    _fpsWindowStart = 0;
++    _fpsLabel.text = @"  — FPS  ";
++}
++- (void)recordPresentedFrameAt:(double)stamp {
++    if (!_showFPS || !_foreground || _settingsOpen || stamp <= 0) return;
++    if (_fpsWindowStart == 0) { _fpsWindowStart = stamp; return; }
++    ++_fpsWindowFrames;
++    double span = stamp - _fpsWindowStart;
++    if (span >= 0.6) {
++        _fpsLabel.text = [NSString stringWithFormat:@"  %.1f FPS  ", _fpsWindowFrames / span];
++        _fpsWindowStart = stamp;
++        _fpsWindowFrames = 0;
++    }
++}
+ - (void)appDidBecomeActive:(NSNotification *)note { (void)note; [self resume]; }
+ - (void)appWillResignActive:(NSNotification *)note { (void)note; [self pause]; }
+ - (void)resume {
++    if (_gameEnded || _quitRequested) return;
+     _foreground = YES;
++    [self resetFPSReading];
+     _centered = NO;
+     [self syncMotion];
+     manx_host_set_active(!_settingsOpen);
+@@ -208,7 +406,8 @@
+     if (!_foreground || _settingsOpen) return;
+     int discrete = pad ? ((int)pad.dpad.right.isPressed - (int)pad.dpad.left.isPressed)
+                        : (!!(_held & 2) - !!(_held & 1));
+-    double stick = pad ? pad.leftThumbstick.xAxis.value : 0;
++    double stick = !pad || _steeringBinding == 2 ? 0 :
++        (_steeringBinding == 1 ? pad.rightThumbstick.xAxis.value : pad.leftThumbstick.xAxis.value);
+     double tilt = 0;
+     BOOL haveTilt = NO;
+     CMDeviceMotion *sample = _motion.deviceMotion;
+@@ -228,46 +427,105 @@
+     }
+     const double lean = manx_choose_lean(discrete, stick, tilt, haveTilt);
+     ManxInput input = {
+-        .gas = pad ? lround(255 * pad.rightTrigger.value) : (_held & 8 ? 255 : 0),
+-        .brake = pad ? lround(255 * pad.leftTrigger.value) : (_held & 4 ? 255 : 0),
++        .gas = pad ? lround(255 * manxPadBindingValue(pad, _bindings[0])) : (_held & 8 ? 255 : 0),
++        .brake = pad ? lround(255 * manxPadBindingValue(pad, _bindings[1])) : (_held & 4 ? 255 : 0),
+         .steering = manx_bank_byte(lean),
+-        .coin = pad ? pad.buttonOptions.isPressed : !!(_held & 16),
+-        .start = pad ? (pad.buttonMenu.isPressed || pad.buttonA.isPressed) : !!(_held & 32)
++        .coin = pad ? manxPadBindingValue(pad, _bindings[2]) >= 0.5f : !!(_held & 16),
++        .start = pad ? manxPadBindingValue(pad, _bindings[3]) >= 0.5f : !!(_held & 32)
+     };
+     manx_host_set_input(input);
+ }
+ 
+ - (void)drawInMTKView:(MTKView *)view {
+     [self updateInputs];
+-    int frameWidth = 0;
++    ManxFrame frame = {0};
+     if (!_pipeline || (_frameInFlight && _frameInFlight.status < MTLCommandBufferStatusCompleted) ||
+-        !manx_host_copy_frame(_bytes.mutableBytes, &frameWidth))
++        !manx_host_copy_frame(_bytes.mutableBytes, &frame))
+         return;
++    const int frameWidth = frame.width, frameHeight = frame.height;
++    CGSize size = view.drawableSize;
+     id<MTLTexture> activeTexture = frameWidth == ManxWideWidth ? _wideFrameTexture : _frameTexture;
++    if (frame.native) {
++        /* A frame from the old drawable is not a native frame for this view. */
++        if (frameHeight != (int)llround(size.height) || frameWidth > (int)llround(size.width))
++            return;
++        if (!_nativeTexture || _nativeTexture.width != (NSUInteger)frameWidth ||
++            _nativeTexture.height != (NSUInteger)frameHeight) {
++            _nativeTexture = nil;
++            MTLTextureDescriptor *target = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:
++                MTLPixelFormatRGBA8Unorm width:frameWidth height:frameHeight mipmapped:NO];
++            target.storageMode = MTLStorageModeShared;
++            target.usage = MTLTextureUsageShaderRead;
++            _nativeTexture = [view.device newTextureWithDescriptor:target];
++            if (!_nativeTexture) {
++                _nativeTextureUnavailable = YES;
++                ManxFrame notNative = {0};
++                _shownFrame = notNative;
++                [self publishDrawableTarget:size];
++                return;
++            }
++        }
++        activeTexture = _nativeTexture;
++    }
+     if (!activeTexture) return;
+     MTLRenderPassDescriptor *pass = view.currentRenderPassDescriptor;
+     id<CAMetalDrawable> drawable = view.currentDrawable;
+     if (!pass || !drawable)
+         return;
+-    [activeTexture replaceRegion:MTLRegionMake2D(0, 0, frameWidth, ManxHeight) mipmapLevel:0
++    [activeTexture replaceRegion:MTLRegionMake2D(0, 0, frameWidth, frameHeight) mipmapLevel:0
+                   withBytes:_bytes.bytes bytesPerRow:frameWidth * 4];
+     id<MTLCommandBuffer> commands = [_commands commandBuffer];
+     id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+-    CGSize size = view.drawableSize;
+-    double scale = fmin(size.width / frameWidth, size.height / ManxHeight);
+-    [encoder setViewport:(MTLViewport){(size.width - frameWidth * scale) / 2,
+-        (size.height - ManxHeight * scale) / 2, frameWidth * scale, ManxHeight * scale, 0, 1}];
++    const double scale = frame.native ? 1.0 : fmin(size.width / frameWidth, size.height / frameHeight);
++    const double left = frame.native ? floor((size.width - frameWidth) * 0.5) : (size.width - frameWidth * scale) * 0.5;
++    [encoder setViewport:(MTLViewport){left, (size.height - frameHeight * scale) / 2,
++        frameWidth * scale, frameHeight * scale, 0, 1}];
+     [encoder setRenderPipelineState:_pipeline];
+     [encoder setFragmentTexture:activeTexture atIndex:0];
+-    const uint32_t smooth = _smoothDisplay ? 1 : 0;
++    const uint32_t smooth = _smoothDisplay && !frame.native ? 1 : 0;
+     [encoder setFragmentBytes:&smooth length:sizeof smooth atIndex:0];
+     [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+     [encoder endEncoding];
++    if (_showFPS && frame.sequence != _lastFPSSampleSequence) {
++        _lastFPSSampleSequence = frame.sequence;
++        typeof(self) __weak weakSelf = self;
++        [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
++            const double stamp = presented.presentedTime;
++            dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf recordPresentedFrameAt:stamp]; });
++        }];
++    }
+     [commands presentDrawable:drawable];
+     _frameInFlight = commands;
++    _shownFrame = frame;
+     [commands commit];
+ }
+-- (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size { (void)view; (void)size; }
++- (void)viewDidLayoutSubviews {
++    [super viewDidLayoutSubviews];
++    MTKView *view = (MTKView *)self.view;
++    UIScreen *screen = view.window.windowScene.screen ?: view.window.screen;
++    if (!screen || CGRectIsEmpty(view.bounds)) return;
++    const CGFloat scale = screen.nativeScale;
++    const CGSize physical = CGSizeMake(round(CGRectGetWidth(view.bounds) * scale),
++                                      round(CGRectGetHeight(view.bounds) * scale));
++    if (physical.width > 0 && physical.height > 0 && !CGSizeEqualToSize(view.drawableSize, physical)) {
++        view.drawableSize = physical;
++        [self publishDrawableTarget:physical];
++    }
++}
++- (void)publishDrawableTarget:(CGSize)size {
++    if (_nativeRequested && !_nativeTextureUnavailable && isfinite(size.width) && isfinite(size.height) &&
++        size.width >= 992 && size.height >= 768 && size.width <= MODEL2_NATIVE_MAX_W &&
++        size.height <= MODEL2_NATIVE_MAX_H && size.width >= size.height) {
++        manx_host_set_native_target((unsigned)llround(size.width), (unsigned)llround(size.height));
++    } else {
++        manx_host_set_native_target(0, 0);
++    }
++}
++- (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size {
++    (void)view;
++    _nativeTextureUnavailable = NO;
++    [self publishDrawableTarget:size];
++}
+ - (void)dealloc { [NSNotificationCenter.defaultCenter removeObserver:self]; }
+ @end
+ 
+--- a/ports/manx_ios/audio/ManxAudioOutput.h
++++ b/ports/manx_ios/audio/ManxAudioOutput.h
+@@ -5,4 +5,5 @@
+  * Call attach before board startup and detach after board shutdown. */
+ - (void)attach;
+ - (void)detach;
++- (void)setGameplayPaused:(BOOL)paused;
+ @end
+--- a/ports/manx_ios/audio/ManxAudioOutput.m
++++ b/ports/manx_ios/audio/ManxAudioOutput.m
+@@ -23,7 +23,7 @@
+ @implementation ManxAudioOutput {
+     ManxPcmQueue _pcm;
+     AudioQueueRef _audio;
+-    BOOL _attached, _interrupted, _foreground, _pcmInitialized;
++    BOOL _attached, _interrupted, _foreground, _pcmInitialized, _gameplayPaused;
+ }
+ 
+ - (instancetype)init {
+@@ -36,7 +36,7 @@
+ }
+ 
+ - (void)updateOutput {
+-    if (!_attached || !_foreground || _interrupted) {
++    if (!_attached || !_foreground || _interrupted || _gameplayPaused) {
+         manx_pcm_set_active(&_pcm, false);
+         if (_audio) {
+             AudioQueueStop(_audio, true);
+@@ -86,6 +86,24 @@
+     }
+ }
+ 
++- (void)retryStaleInterruptionOnResume {
++    /* Ended notifications can be missed if the app was suspended. Try only
++     * on a real foreground/user-resume event; honor a denied activation. */
++    if (_attached && _foreground && !_gameplayPaused && _interrupted) {
++        if ([AVAudioSession.sharedInstance setActive:YES error:nil])
++            _interrupted = NO;
++    }
++}
++
++- (void)setGameplayPaused:(BOOL)paused {
++    NSAssert(NSThread.isMainThread, @"Audio lifecycle is controlled on the main thread.");
++    if (_gameplayPaused != paused) {
++        _gameplayPaused = paused;
++        if (!paused) [self retryStaleInterruptionOnResume];
++        [self updateOutput];
++    }
++}
++
+ - (void)attach {
+     NSAssert(NSThread.isMainThread, @"Audio lifecycle is controlled on the main thread.");
+     if (_attached)
+@@ -96,6 +114,7 @@
+     [center addObserver:self selector:@selector(didBecomeActive:) name:UIApplicationDidBecomeActiveNotification object:nil];
+     [center addObserver:self selector:@selector(willResignActive:) name:UIApplicationWillResignActiveNotification object:nil];
+     [center addObserver:self selector:@selector(interruption:) name:AVAudioSessionInterruptionNotification object:nil];
++    [center addObserver:self selector:@selector(mediaServicesReset:) name:AVAudioSessionMediaServicesWereResetNotification object:nil];
+     model2recomp_set_pcm_sink(submitPCM, &_pcm);
+     [self updateOutput];
+ }
+@@ -103,6 +122,7 @@
+ - (void)didBecomeActive:(NSNotification *)notification {
+     (void)notification;
+     _foreground = YES;
++    [self retryStaleInterruptionOnResume];
+     [self updateOutput];
+ }
+ 
+@@ -123,6 +143,21 @@
+         [self updateOutput];
+     });
+ }
++
++- (void)mediaServicesReset:(NSNotification *)notification {
++    (void)notification;
++    dispatch_async(dispatch_get_main_queue(), ^{
++        if (!self->_attached) return;
++        /* The audio server invalidated queue resources. Dispose the stale
++         * local handle, then rebuild configuration without clearing a live
++         * interruption. */
++        AudioQueueRef stale = self->_audio;
++        self->_audio = NULL;
++        if (stale) AudioQueueDispose(stale, true);
++        manx_pcm_set_active(&self->_pcm, false);
++        [self updateOutput];
++    });
++}
+ 
+ - (void)detach {
+     NSAssert(NSThread.isMainThread, @"Audio lifecycle is controlled on the main thread.");
+--- a/tests/headless/test_native_host.c
++++ b/tests/headless/test_native_host.c
+@@ -18,16 +18,28 @@
+ {
+     assert(argc == 2);
+     pthread_t worker;
+-    int width = 0;
++    ManxFrame frame = {0};
++    manx_host_set_native_target(2868, 1320);
+     manx_host_set_race_wide(true);
+     assert(pthread_create(&worker, NULL, board, argv[1]) == 0);
+     wait_short();
+-    assert(!manx_host_copy_frame(pixels, &width));
++    assert(!manx_host_copy_frame(pixels, &frame));
+     manx_host_set_active(true);
+-    for (unsigned attempt = 0; attempt < 300 && !manx_host_copy_frame(pixels, &width); ++attempt)
++    for (unsigned attempt = 0; attempt < 300 && !manx_host_copy_frame(pixels, &frame); ++attempt)
+         wait_short();
+-    assert(manx_host_copy_frame(pixels, &width));
+-    assert(width == ManxWidth);  /* startup never switches to race widescreen */
++    assert(manx_host_copy_frame(pixels, &frame));
++    for (unsigned attempt = 0; attempt < 300 && !frame.native; ++attempt) {
++        wait_short();
++        assert(manx_host_copy_frame(pixels, &frame));
++    }
++    assert(frame.native && frame.width == 1705 && frame.height == 1320);
++    assert(frame.sequence != 0);  /* no wide race detected in startup */
++    manx_host_set_native_target(0, 0);
++    for (unsigned attempt = 0; attempt < 300 && frame.native; ++attempt) {
++        wait_short();
++        assert(manx_host_copy_frame(pixels, &frame));
++    }
++    assert(!frame.native && frame.width == ManxWidth && frame.height == ManxHeight);
+     manx_host_set_input((ManxInput){.gas = 200, .brake = 180, .steering = 122});
+     manx_host_set_active(false);
+     wait_short();

@@ -16,7 +16,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   build:
-    if: github.repository == 'ajellia81-cmd/manx-tt-ios-public-build' && github.event.repository.private == false && github.ref == 'refs/heads/dot/ios-device-followup-dec14' && github.run_attempt == 1
+    if: github.repository == 'ajellia81-cmd/manx-tt-ios-public-build' && github.event.repository.private == false && github.ref == 'refs/heads/dot/ios-native-pixels-dec15' && github.run_attempt == 1
     runs-on: macos-15
     timeout-minutes: 30
     defaults:
@@ -41,7 +41,9 @@ jobs:
           git -C source apply ../config/device-followup.patch
           git -C source apply --check ../config/display-2x.patch
           git -C source apply ../config/display-2x.patch
-          python3 -c 'from pathlib import Path; p=Path("source/ports/manx_ios/native/build_iphoneos.sh"); s=p.read_text(); old=chr(34)+"2"+chr(34)+", CFBundleShortVersionString="+chr(34)+"0.2"+chr(34); new=old.replace(chr(34)+"2"+chr(34),chr(34)+"3"+chr(34)).replace("0.2","0.3"); assert s.count(old)==1; p.write_text(s.replace(old,new))'
+          git -C source apply --check ../config/display-native-v4.patch
+          git -C source apply ../config/display-native-v4.patch
+          python3 -c 'from pathlib import Path; p=Path("source/ports/manx_ios/native/build_iphoneos.sh"); s=p.read_text(); old=chr(34)+"2"+chr(34)+", CFBundleShortVersionString="+chr(34)+"0.2"+chr(34); new=old.replace(chr(34)+"2"+chr(34),chr(34)+"4"+chr(34)).replace("0.2","0.4"); assert s.count(old)==1; p.write_text(s.replace(old,new))'
           (cd source && cc -std=c17 -Wall -Wextra -Werror tests/headless/test_manx_input_policy.c -lm -o "$work/test-manx-input-policy")
           "$work/test-manx-input-policy"
           (cd source && python3 tests/headless/test_manx_twin_audio.py)
