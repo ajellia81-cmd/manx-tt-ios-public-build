@@ -127,8 +127,8 @@ jobs:
           git -C source apply --check ../v014-source.patch >overlay-private.log 2>&1 || fail baseline-mismatch
           git -C source apply ../v014-source.patch >overlay-private.log 2>&1 || fail overlay-apply
           test "$(shasum -a 256 source/src/manx_tile.metal | cut -d' ' -f1)" = 76cab68a9b52c5b8005f9a2e64420a2721e2ad3d5c6c1f86fc8d340c5bb16532 || fail wrong-metal-source
-          (cd source && cc -std=c17 -Wall -Wextra -Werror -I ports/manx_ios/native tests/headless/test_manx_touch_tilt_reset.c -lm -o "$work/test-manx-touch-tilt-reset")
-          "$work/test-manx-touch-tilt-reset"
+          (cd source && cc -std=c17 -Wall -Wextra -Werror -I ports/manx_ios/native tests/headless/test_manx_touch_tilt_reset.c -lm -o "$RUNNER_TEMP/manx-private/test-manx-touch-tilt-reset")
+          "$RUNNER_TEMP/manx-private/test-manx-touch-tilt-reset"
           rm -f v014-source.patch overlay-private.log
           # Version the packaged app, not the public workflow checkout.
           python3 - <<'VERSION'
