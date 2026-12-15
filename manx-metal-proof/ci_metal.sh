@@ -8,7 +8,6 @@ summary() {
 [ "$(uname -s)" = Darwin ] || { echo 'Full Apple Xcode host required' >&2; exit 68; }
 case "${1:-}" in
   compile)
-    shasum -a 256 fixture-edge.bin fixture-odd.bin fixture-native.bin
     xcodebuild -version
     for sdk in macosx iphoneos; do
       xcrun --sdk "$sdk" --show-sdk-version
@@ -21,6 +20,7 @@ case "${1:-}" in
     summary 'Offline compile PASS: macOS and iPhoneOS Metal libraries, plus macOS parity verifier.'
     ;;
   compare)
+    shasum -a 256 fixture-edge.bin fixture-odd.bin fixture-native.bin
     rc=0
     ./verify_metal manx-tile-macosx.metallib fixture-edge.bin fixture-odd.bin fixture-native.bin || rc=$?
     case "$rc" in
