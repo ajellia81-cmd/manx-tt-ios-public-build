@@ -1,0 +1,106 @@
+--- a/ports/manx_ios/native/NativeMain.m
++++ b/ports/manx_ios/native/NativeMain.m
+@@ -261,33 +261,82 @@
+ - (void)presentSwitchSettings {
+     UIViewController *sheet = [UIViewController new];
+     sheet.modalPresentationStyle = UIModalPresentationOverFullScreen;
+-    sheet.view.backgroundColor = UIColor.systemBackgroundColor;
++    sheet.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
++    sheet.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
++    sheet.view.backgroundColor = UIColor.clearColor;
++
++    UIView *panel = [UIView new];
++    panel.translatesAutoresizingMaskIntoConstraints = NO;
++    panel.accessibilityViewIsModal = YES;
++    panel.backgroundColor = [UIColor colorWithWhite:0.055 alpha:
++        UIAccessibilityIsReduceTransparencyEnabled() ? 1.0 : 0.88];
++    panel.layer.cornerRadius = 16.0;
++    panel.layer.borderWidth = 1.0;
++    panel.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.24].CGColor;
++    panel.clipsToBounds = YES;
++    [sheet.view addSubview:panel];
++
++    UILayoutGuide *safe = sheet.view.safeAreaLayoutGuide;
++    NSLayoutConstraint *preferredWidth = [panel.widthAnchor constraintEqualToConstant:410];
++    NSLayoutConstraint *preferredHeight = [panel.heightAnchor constraintEqualToConstant:310];
++    preferredWidth.priority = UILayoutPriorityDefaultHigh;
++    preferredHeight.priority = UILayoutPriorityDefaultHigh;
++
++    UILabel *title = [UILabel new];
++    title.text = @"리컴프 설정";
++    title.font = [UIFont preferredFontForTextStyle:UIFontTextStyleTitle2];
++    title.adjustsFontForContentSizeCategory = YES;
++    title.numberOfLines = 1;
++    title.adjustsFontSizeToFitWidth = YES;
++    title.minimumScaleFactor = 0.65;
++    title.accessibilityTraits = UIAccessibilityTraitHeader;
++
++    typeof(self) __weak weakSelf = self;
++    UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
++    UIButtonConfiguration *closeStyle = [UIButtonConfiguration tintedButtonConfiguration];
++    closeStyle.image = [UIImage systemImageNamed:@"xmark"];
++    close.configuration = closeStyle;
++    close.accessibilityLabel = @"설정 닫기";
++    [close addAction:[UIAction actionWithHandler:^(__unused UIAction *action) {
++        [weakSelf finishSwitchSettings:^{ [weakSelf closeSettings]; }];
++    }] forControlEvents:UIControlEventPrimaryActionTriggered];
++
++    UIStackView *header = [[UIStackView alloc] initWithArrangedSubviews:@[title, close]];
++    header.translatesAutoresizingMaskIntoConstraints = NO;
++    header.alignment = UIStackViewAlignmentCenter;
++    header.spacing = 12;
++    [panel addSubview:header];
++
+     UIScrollView *scroll = [UIScrollView new];
+     scroll.translatesAutoresizingMaskIntoConstraints = NO;
+-    [sheet.view addSubview:scroll];
+-    UILayoutGuide *safe = sheet.view.safeAreaLayoutGuide;
++    scroll.alwaysBounceVertical = NO;
++    [panel addSubview:scroll];
+     UIStackView *stack = [UIStackView new];
+     stack.axis = UILayoutConstraintAxisVertical;
+     stack.spacing = 4;
+     stack.translatesAutoresizingMaskIntoConstraints = NO;
+     [scroll addSubview:stack];
+     [NSLayoutConstraint activateConstraints:@[
+-        [scroll.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:24],
+-        [scroll.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-24],
+-        [scroll.topAnchor constraintEqualToAnchor:safe.topAnchor constant:12],
+-        [scroll.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12],
++        [panel.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
++        [panel.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor],
++        [panel.widthAnchor constraintLessThanOrEqualToAnchor:safe.widthAnchor multiplier:0.86],
++        [panel.heightAnchor constraintLessThanOrEqualToAnchor:safe.heightAnchor multiplier:0.78],
++        preferredWidth, preferredHeight,
++        [header.leadingAnchor constraintEqualToAnchor:panel.leadingAnchor constant:16],
++        [header.trailingAnchor constraintEqualToAnchor:panel.trailingAnchor constant:-12],
++        [header.topAnchor constraintEqualToAnchor:panel.topAnchor constant:8],
++        [close.widthAnchor constraintEqualToConstant:44],
++        [close.heightAnchor constraintEqualToConstant:44],
++        [scroll.leadingAnchor constraintEqualToAnchor:panel.leadingAnchor constant:12],
++        [scroll.trailingAnchor constraintEqualToAnchor:panel.trailingAnchor constant:-12],
++        [scroll.topAnchor constraintEqualToAnchor:header.bottomAnchor constant:4],
++        [scroll.bottomAnchor constraintEqualToAnchor:panel.bottomAnchor constant:-12],
+         [stack.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor],
+         [stack.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor],
+         [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor],
+         [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor],
+         [stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor]
+     ]];
+-    UILabel *title = [UILabel new];
+-    title.text = @"리컴프 설정";
+-    title.font = [UIFont preferredFontForTextStyle:UIFontTextStyleTitle2];
+-    title.adjustsFontForContentSizeCategory = YES;
+-    title.accessibilityTraits = UIAccessibilityTraitHeader;
+-    [stack addArrangedSubview:title];
+     UILabel *hint = [UILabel new];
+     hint.text = @"방향키: 이동  ·  A: 선택  ·  B: 계속";
+     hint.textColor = UIColor.secondaryLabelColor;
+@@ -336,7 +385,6 @@
+         [rows addObject:button];
+     };
+ 
+-    typeof(self) __weak weakSelf = self;
+     addSwitch(@"기울기 조향", _motionEnabled, ^(BOOL on) {
+         typeof(self) owner = weakSelf;
+         if (!owner) return;

@@ -1,0 +1,161 @@
+--- a/src/geometry.c
++++ b/src/geometry.c
+@@ -29,6 +29,11 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
++#if (defined(MANX_NATIVE_HOST) && defined(__APPLE__)) || defined(MANX_TEST_RASTER_BANDS)
++#include <dispatch/dispatch.h>
++#define MANX_RASTER_BANDS 8
++#endif
++
+ /* MODEL2_POLYCOUNT accounting: how many polygons the engine saw, and how many
+  * it threw away. */
+ unsigned g_geo_seen, g_geo_culled, g_geo_clipped;
+@@ -1421,7 +1426,8 @@
+  * blending and the microtexture as MAME does.
+  */
+ static void fill_triangle(const vertex_t *a, const vertex_t *b, const vertex_t *c,
+-                          const shading_t *sh, const int16_t *viewport)
++                          const shading_t *sh, const int16_t *viewport,
++                          int band_begin, int band_end)
+ {
+     uint32_t *fb = s_destmap;
+     if (!fb) return;
+@@ -1464,6 +1470,8 @@
+     vy1 = (int)ceilf(vy1 * scale - 0.5f);
+     if (min_y < vy0) min_y = vy0;
+     if (max_y > vy1) max_y = vy1;
++    if (min_y < band_begin) min_y = band_begin;
++    if (max_y > band_end) max_y = band_end;
+     if (min_x >= max_x || min_y >= max_y) return;
+ 
+     float area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+@@ -1660,6 +1668,62 @@
+     }
+ }
+ 
++#ifdef MANX_RASTER_BANDS
++typedef struct {
++    const polygon_t *poly;
++    shading_t shade;
++    float low_y, high_y;
++} manx_raster_command_t;
++
++typedef struct {
++    const manx_raster_command_t *commands;
++    size_t count;
++    unsigned height;
++} manx_raster_batch_t;
++
++static manx_raster_command_t *s_manx_commands;
++static size_t s_manx_command_capacity;
++
++/* One band owns complete horizontal destination rows. Replay in the original
++ * polygon order, so priority, transparency and exact sample positions match
++ * serial fill. The calling thread joins before the guest touches palette,
++ * textures, geometry or presentation again. */
++static void manx_rasterize_band(void *context, size_t index)
++{
++    const manx_raster_batch_t *batch = context;
++    const int lo = (int)(batch->height * index / MANX_RASTER_BANDS);
++    const int hi = (int)(batch->height * (index + 1) / MANX_RASTER_BANDS);
++    for (size_t n = 0; n < batch->count; ++n) {
++        const manx_raster_command_t *entry = &batch->commands[n];
++        if (entry->high_y <= (float)lo || entry->low_y >= (float)hi)
++            continue;
++        const polygon_t *poly = entry->poly;
++        for (unsigned i = 1; i + 1 < poly->num_vertices; ++i)
++            fill_triangle(&poly->v[0], &poly->v[i], &poly->v[i + 1],
++                          &entry->shade, poly->viewport, lo, hi);
++    }
++}
++
++static void manx_append_command(manx_raster_command_t *entry, const polygon_t *poly,
++                                const shading_t *shade)
++{
++    *entry = (manx_raster_command_t){.poly = poly, .shade = *shade,
++        .low_y = INFINITY, .high_y = -INFINITY};
++    for (unsigned i = 0; i < poly->num_vertices; ++i) {
++        const float y = poly->v[i].y * s_render_scale;
++        if (!isfinite(y)) {
++            /* Let fill_triangle reject invalid triangles individually, as
++             * before. A different fan triangle can still be valid. */
++            entry->low_y = -INFINITY;
++            entry->high_y = INFINITY;
++            break;
++        }
++        if (entry->low_y > y) entry->low_y = y;
++        if (entry->high_y < y) entry->high_y = y;
++    }
++}
++#endif
++
+ void geo_render_polygons(void)
+ {
+     raster_state_t *raster = s_raster;
+@@ -1698,6 +1762,22 @@
+     if (raster->poly_list_index == 0)
+         return;
+ 
++#ifdef MANX_RASTER_BANDS
++    bool parallel = s_render_height >= 2u * FB_HEIGHT &&
++        raster->poly_list_index >= 12 && g_probe_x < 0 && g_shade_dump == 0;
++    size_t command_count = 0;
++    if (parallel && s_manx_command_capacity < raster->poly_list_index) {
++        size_t capacity = s_manx_command_capacity ? s_manx_command_capacity : 128;
++        while (capacity < raster->poly_list_index) capacity *= 2;
++        manx_raster_command_t *grown = realloc(s_manx_commands, capacity * sizeof *grown);
++        if (grown) {
++            s_manx_commands = grown;
++            s_manx_command_capacity = capacity;
++        } else {
++            parallel = false;
++        }
++    }
++#endif
+     for (int window = raster->cur_window; window >= 0; window--) {
+         for (int32_t z = raster->min_z; z <= raster->max_z; z++) {
+             polygon_t *poly = raster->poly_sorted_list[z];
+@@ -1759,15 +1839,28 @@
+                         }
+                     }
+ 
++#ifdef MANX_RASTER_BANDS
++                    if (parallel) {
++                        manx_append_command(&s_manx_commands[command_count++], poly, &sh);
++                    } else
++#endif
+                     for (int i = 1; i + 1 < poly->num_vertices; i++)
+                         fill_triangle(&poly->v[0], &poly->v[i], &poly->v[i + 1],
+-                                      &sh, poly->viewport);
++                                      &sh, poly->viewport, 0, (int)s_render_height);
+                 }
+                 poly = poly->next;
+             }
+         }
+     }
+ 
++#ifdef MANX_RASTER_BANDS
++    if (command_count) {
++        manx_raster_batch_t batch = {s_manx_commands, command_count, s_render_height};
++        dispatch_apply_f(MANX_RASTER_BANDS,
++                         dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
++                         &batch, manx_rasterize_band);
++    }
++#endif
+     s_render_done = true;
+ }
+ 
+@@ -1817,6 +1910,11 @@
+ 
+ void geo_shutdown(void)
+ {
++#ifdef MANX_RASTER_BANDS
++    free(s_manx_commands);
++    s_manx_commands = NULL;
++    s_manx_command_capacity = 0;
++#endif
+     if (s_raster) free(s_raster->poly_list);
+     free(s_destmap); s_destmap = NULL;
+     free(s_raster);  s_raster = NULL;
