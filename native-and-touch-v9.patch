@@ -1,0 +1,212 @@
+--- a/src/video.c
++++ b/src/video.c
+@@ -637,6 +637,44 @@
+ /* --- Rendering --- */
+ 
+ unsigned g_fb_copied;
++
++#if ((defined(MANX_NATIVE_HOST) && defined(__APPLE__) && defined(__aarch64__)) || \
++     defined(MANX_TEST_NATIVE_COMPOSITION)) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
++#define MANX_NATIVE_COMPOSITION 1
++typedef uint32_t manx_color4 __attribute__((vector_size(16)));
++
++/* Blend actual high-resolution samples over the board tile background.
++ * Geometry words are 0xAARRGGBB; the Metal upload is RGBA byte order.
++ * A zero geometry word leaves the corresponding tile pixel untouched. */
++static inline unsigned manx_compose_native_row(const uint32_t *src, uint8_t *dst, unsigned width)
++{
++    manx_color4 covered = {0, 0, 0, 0};
++    unsigned x = 0;
++    for (; x + 4 <= width; x += 4) {
++        manx_color4 argb, background;
++        memcpy(&argb, src + x, sizeof argb);
++        memcpy(&background, dst + 4 * x, sizeof background);
++        const manx_color4 keep = (manx_color4)(argb == 0u);
++        manx_color4 rgba = ((argb & 0xffu) << 16) | (argb & 0xff00u) |
++                           ((argb >> 16) & 0xffu) | 0xff000000u;
++        rgba = (rgba & ~keep) | (background & keep);
++        memcpy(dst + 4 * x, &rgba, sizeof rgba);
++        covered += ~keep & 1u;
++    }
++    unsigned count = covered[0] + covered[1] + covered[2] + covered[3];
++    for (; x < width; ++x) {
++        const uint32_t p = src[x];
++        if (p) {
++            dst[4 * x + 0] = (uint8_t)(p >> 16);
++            dst[4 * x + 1] = (uint8_t)(p >> 8);
++            dst[4 * x + 2] = (uint8_t)p;
++            dst[4 * x + 3] = 255;
++            ++count;
++        }
++    }
++    return count;
++}
++#endif
+ 
+ void video_render_frame(void)
+ {
+@@ -711,6 +749,12 @@
+             const uint32_t *src = scene + (size_t)y * geo_destmap_pitch();
+             uint8_t *dst = s_framebuffer + (size_t)y * width * 4;
+ 
++#ifdef MANX_NATIVE_COMPOSITION
++            if (native) {
++                g_fb_copied += manx_compose_native_row(src, dst, width);
++                continue;
++            }
++#endif
+             for (unsigned x = 0; x < width; x++) {
+                 uint32_t p = src[x];
+                 if (!p) continue;
+--- a/src/geometry.c
++++ b/src/geometry.c
+@@ -32,6 +32,7 @@
+ #if (defined(MANX_NATIVE_HOST) && defined(__APPLE__)) || defined(MANX_TEST_RASTER_BANDS)
+ #include <dispatch/dispatch.h>
+ #define MANX_RASTER_BANDS 8
++#define MANX_PHYSICAL_RASTER_BANDS 24
+ #endif
+ 
+ /* MODEL2_POLYCOUNT accounting: how many polygons the engine saw, and how many
+@@ -1324,7 +1325,7 @@
+     memcpy(&ival, &value, sizeof ival);
+     ival >>= 16;
+ 
+-    return (((int32_t)(ival >> 7) - 127) << 8) | table[ival & 127];
++    return ((int32_t)(ival >> 7) - 127) * 256 + table[ival & 127];
+ }
+ 
+ /*
+@@ -1678,7 +1679,7 @@
+ typedef struct {
+     const manx_raster_command_t *commands;
+     size_t count;
+-    unsigned height;
++    unsigned height, bands;
+ } manx_raster_batch_t;
+ 
+ static manx_raster_command_t *s_manx_commands;
+@@ -1691,8 +1692,8 @@
+ static void manx_rasterize_band(void *context, size_t index)
+ {
+     const manx_raster_batch_t *batch = context;
+-    const int lo = (int)(batch->height * index / MANX_RASTER_BANDS);
+-    const int hi = (int)(batch->height * (index + 1) / MANX_RASTER_BANDS);
++    const int lo = (int)(batch->height * index / batch->bands);
++    const int hi = (int)(batch->height * (index + 1) / batch->bands);
+     for (size_t n = 0; n < batch->count; ++n) {
+         const manx_raster_command_t *entry = &batch->commands[n];
+         if (entry->high_y <= (float)lo || entry->low_y >= (float)hi)
+@@ -1855,8 +1856,12 @@
+ 
+ #ifdef MANX_RASTER_BANDS
+     if (command_count) {
+-        manx_raster_batch_t batch = {s_manx_commands, command_count, s_render_height};
+-        dispatch_apply_f(MANX_RASTER_BANDS,
++        /* Native races often concentrate textured road and bikes in a few
++         * rows. Shorter jobs reduce the longest worker tail without changing
++         * pixel ownership or the device-proven 2× scheduler. */
++        const unsigned bands = s_native_rendered ? MANX_PHYSICAL_RASTER_BANDS : MANX_RASTER_BANDS;
++        manx_raster_batch_t batch = {s_manx_commands, command_count, s_render_height, bands};
++        dispatch_apply_f(bands,
+                          dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                          &batch, manx_rasterize_band);
+     }
+--- a/ports/manx_ios/native/NativeMain.m
++++ b/ports/manx_ios/native/NativeMain.m
+@@ -54,7 +54,7 @@
+     uint64_t _lastCopiedSequence, _lastUploadedSequence;
+     ManxAudioOutput *_audio;
+     NSMutableData *_bytes;
+-    UIStackView *_touch;
++    NSArray<UIStackView *> *_touchGroups;
+     UIButton *_settingsButton;
+     UILabel *_fpsLabel;
+     CMMotionManager *_motion;
+@@ -122,22 +122,33 @@
+     _wideFrameTexture = [view.device newTextureWithDescriptor:texture];
+     if (!_wideFrameTexture) manx_host_set_race_wide(NO);
+     self.view = view;
+-    _touch = [UIStackView new];
+-    _touch.spacing = 10;
+-    _touch.distribution = UIStackViewDistributionFillEqually;
+-    _touch.translatesAutoresizingMaskIntoConstraints = NO;
+-    NSArray *titles = @[@"◀", @"▶", @"브레이크", @"가속", @"코인", @"시작"];
++    UIStackView *steering = [UIStackView new];
++    UIStackView *pedals = [UIStackView new];
++    UIStackView *cabinet = [UIStackView new];
++    _touchGroups = @[steering, pedals, cabinet];
++    for (UIStackView *group in _touchGroups) {
++        group.spacing = 8;
++        group.distribution = UIStackViewDistributionFillEqually;
++        group.translatesAutoresizingMaskIntoConstraints = NO;
++        [view addSubview:group];
++    }
++    NSArray<NSString *> *titles = @[@"◀", @"▶", @"브레이크", @"가속", @"코인", @"시작"];
++    NSArray<NSString *> *labels = @[@"왼쪽 조향", @"오른쪽 조향", @"브레이크", @"가속", @"코인", @"시작"];
+     for (NSUInteger i = 0; i < titles.count; ++i) {
+         UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+         button.tag = 1 << i;
+-        button.configuration = [UIButtonConfiguration tintedButtonConfiguration];
+-        [button setTitle:titles[i] forState:UIControlStateNormal];
++        button.accessibilityLabel = labels[i];
++        UIButtonConfiguration *configuration = [UIButtonConfiguration tintedButtonConfiguration];
++        configuration.title = titles[i];
++        configuration.contentInsets = NSDirectionalEdgeInsetsMake(4, 3, 4, 3);
++        button.configuration = configuration;
+         [button addTarget:self action:@selector(down:) forControlEvents:UIControlEventTouchDown];
+         [button addTarget:self action:@selector(up:) forControlEvents:UIControlEventTouchUpInside |
+             UIControlEventTouchUpOutside | UIControlEventTouchCancel | UIControlEventTouchDragExit];
+-        [_touch addArrangedSubview:button];
+-    }
+-    [view addSubview:_touch];
++        UIStackView *group = _touchGroups[i / 2];
++        [group addArrangedSubview:button];
++        [button.widthAnchor constraintEqualToConstant:i < 2 ? 60 : (i < 4 ? 74 : 48)].active = YES;
++    }
+     _settingsButton = [UIButton buttonWithType:UIButtonTypeSystem];
+     _settingsButton.configuration = [UIButtonConfiguration tintedButtonConfiguration];
+     [_settingsButton setTitle:@"설정" forState:UIControlStateNormal];
+@@ -155,10 +166,15 @@
+     [view addSubview:_fpsLabel];
+     UILayoutGuide *safe = view.safeAreaLayoutGuide;
+     [NSLayoutConstraint activateConstraints:@[
+-        [_touch.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:12],
+-        [_touch.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12],
+-        [_touch.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12],
+-        [_touch.heightAnchor constraintEqualToConstant:52],
++        [steering.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:12],
++        [steering.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12],
++        [steering.heightAnchor constraintEqualToConstant:56],
++        [pedals.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12],
++        [pedals.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12],
++        [pedals.heightAnchor constraintEqualToConstant:56],
++        [cabinet.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:12],
++        [cabinet.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8],
++        [cabinet.heightAnchor constraintEqualToConstant:44],
+         [_settingsButton.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8],
+         [_settingsButton.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-8],
+         [_fpsLabel.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8],
+@@ -189,7 +205,7 @@
+             self->_gameEnded = YES;
+             [self pause];
+             self->_settingsButton.hidden = YES;
+-            self->_touch.hidden = YES;
++            for (UIStackView *group in self->_touchGroups) group.hidden = YES;
+             self->_fpsLabel.hidden = YES;
+             if (self->_quitRequested) {
+                 UIAlertController *done = [UIAlertController alertControllerWithTitle:@"게임 종료"
+@@ -676,9 +692,10 @@
+ }
+ - (void)syncController:(GCExtendedGamepad *)pad {
+     BOOL connected = pad != nil;
+-    if (_touch.hidden != connected) _held = 0;
+-    _touch.hidden = connected || _gameEnded || _quitRequested;
+-    _settingsButton.hidden = connected || _gameEnded || _quitRequested;
++    BOOL hideTouch = connected || _gameEnded || _quitRequested;
++    if (_touchGroups.firstObject.hidden != hideTouch) _held = 0;
++    for (UIStackView *group in _touchGroups) group.hidden = hideTouch;
++    _settingsButton.hidden = hideTouch;
+     if (_observedPad == pad) return;
+     _observedPad.buttonHome.pressedChangedHandler = nil;
+     _observedPad.buttonHome.preferredSystemGestureState = GCSystemGestureStateEnabled;
