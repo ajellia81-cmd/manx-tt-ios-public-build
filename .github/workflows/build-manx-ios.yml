@@ -24,6 +24,9 @@ jobs:
           fetch-depth: 1
           submodules: false
           lfs: false
+      - name: Compile for macOS and iPhoneOS even if GPU is unavailable
+        working-directory: manx-metal-proof
+        run: sh ci_metal.sh compile
       - name: Generate fresh synthetic fixtures from verified public source
         run: |
           set -euo pipefail
@@ -57,9 +60,6 @@ jobs:
           git -C source apply --check ../config/native-decoded-textures-v11.patch
           git -C source apply ../config/native-decoded-textures-v11.patch
           (cd manx-metal-proof && sh make_cpu_fixture.sh ../source --write-fixtures)
-      - name: Compile for macOS and iPhoneOS even if GPU is unavailable
-        working-directory: manx-metal-proof
-        run: sh ci_metal.sh compile
       - name: Compare on runner GPU if visible
         working-directory: manx-metal-proof
         run: sh ci_metal.sh compare
