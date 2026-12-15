@@ -64,9 +64,12 @@ jobs:
           printf '%s  %s\n' 'f302ea3bb0d31632a208461084a36704a368aed543af625e8c9e6bda68f7121b' config/analog-perf-audio-v10.patch | shasum -a 256 -c -
           git -C source apply --check ../config/analog-perf-audio-v10.patch
           git -C source apply ../config/analog-perf-audio-v10.patch
+          printf '%s  %s\n' 'a648d59b425197aee0b21666877184168299961e90bc8cee576012b5a4f66d44' config/native-decoded-textures-v11.patch | shasum -a 256 -c -
+          git -C source apply --check ../config/native-decoded-textures-v11.patch
+          git -C source apply ../config/native-decoded-textures-v11.patch
           (cd source && cc -std=c17 -Wall -Wextra -Werror -DMANX_LOCAL_SCSP -I include tests/headless/test_manx_timer_02.c src/timer.c -o "$work/test-manx-sound-timers")
           "$work/test-manx-sound-timers"
-          python3 -c 'from pathlib import Path; p=Path("source/ports/manx_ios/native/build_iphoneos.sh"); s=p.read_text(); old=chr(34)+"2"+chr(34)+", CFBundleShortVersionString="+chr(34)+"0.2"+chr(34); new=old.replace(chr(34)+"2"+chr(34),chr(34)+"10"+chr(34)).replace("0.2","0.10"); assert s.count(old)==1; p.write_text(s.replace(old,new))'
+          python3 -c 'from pathlib import Path; p=Path("source/ports/manx_ios/native/build_iphoneos.sh"); s=p.read_text(); old=chr(34)+"2"+chr(34)+", CFBundleShortVersionString="+chr(34)+"0.2"+chr(34); new=old.replace(chr(34)+"2"+chr(34),chr(34)+"11"+chr(34)).replace("0.2","0.11"); assert s.count(old)==1; p.write_text(s.replace(old,new))'
           (cd source && cc -std=c17 -Wall -Wextra -Werror tests/headless/test_manx_input_policy.c -lm -o "$work/test-manx-input-policy")
           "$work/test-manx-input-policy"
           (cd source && python3 tests/headless/test_manx_twin_audio.py)
