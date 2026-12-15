@@ -1,0 +1,638 @@
+diff --git a/include/model2recomp/sound.h b/include/model2recomp/sound.h
+index 8c72f54..7731428 100644
+--- a/include/model2recomp/sound.h
++++ b/include/model2recomp/sound.h
+@@ -39,6 +39,11 @@ void sound_load_samples(const uint8_t *data, uint32_t size);
+ /* Generate audio samples for one frame (~735 samples at 44100 Hz / 60 fps) */
+ void sound_generate_samples(int16_t *buffer, int num_samples);
+ 
++/* Owner-initiated sound diagnostic: bounded timings/metadata, never PCM. */
++void sound_trace_set_enabled(bool enabled);
++bool sound_trace_export(const char *path);
++void sound_trace_note_output(unsigned requested, unsigned copied);
++
+ /* Run sound CPU for given number of cycles */
+ void sound_run_frame(void);
+ 
+diff --git a/ports/manx_ios/audio/ManxAudioOutput.m b/ports/manx_ios/audio/ManxAudioOutput.m
+index 035d5ea..78f6148 100644
+--- a/ports/manx_ios/audio/ManxAudioOutput.m
++++ b/ports/manx_ios/audio/ManxAudioOutput.m
+@@ -1,6 +1,7 @@
+ #import "ManxAudioOutput.h"
+ #import "PcmQueue.h"
+ #import "model2recomp/model2recomp.h"
++#import "model2recomp/sound.h"
+ #import <AudioToolbox/AudioToolbox.h>
+ #import <AVFoundation/AVFoundation.h>
+ #import <UIKit/UIKit.h>
+@@ -15,7 +16,8 @@ static void submitPCM(void *context, const int16_t *samples, unsigned frames)
+ static void fillBuffer(void *context, AudioQueueRef audio, AudioQueueBufferRef buffer)
+ {
+     ManxPcmQueue *pcm = context;
+-    manx_pcm_pull(pcm, buffer->mAudioData, OutputBlockFrames);
++    const size_t copied = manx_pcm_pull(pcm, buffer->mAudioData, OutputBlockFrames);
++    sound_trace_note_output(OutputBlockFrames, (unsigned)copied);
+     buffer->mAudioDataByteSize = OutputBlockFrames * 2 * sizeof(int16_t);
+     AudioQueueEnqueueBuffer(audio, buffer, 0, NULL);
+ }
+diff --git a/ports/manx_ios/native/NativeMain.m b/ports/manx_ios/native/NativeMain.m
+index eb1b910..13f6e5d 100644
+--- a/ports/manx_ios/native/NativeMain.m
++++ b/ports/manx_ios/native/NativeMain.m
+@@ -6,6 +6,7 @@
+ #import "NativePlatform.h"
+ #import "ManxAudioOutput.h"
+ #import "ManxInputPolicy.h"
++#import "model2recomp/sound.h"
+ 
+ typedef NS_ENUM(NSInteger, ManxPadBinding) {
+     ManxBindA, ManxBindB, ManxBindX, ManxBindY, ManxBindL1, ManxBindR1,
+@@ -34,6 +35,13 @@ static float manxPadBindingValue(GCExtendedGamepad *pad, ManxPadBinding binding)
+ }
+ 
+ @interface ManxController : UIViewController <MTKViewDelegate>
++- (void)presentSwitchSettings;
++- (void)shareSoundTrace;
++- (void)openRenderQuality;
++- (void)openControllerMappings;
++- (void)confirmCleanQuit;
++- (GCExtendedGamepad *)currentPad;
++- (void)updateSwitchSettingsWithPad:(GCExtendedGamepad *)pad;
+ @end
+ 
+ @implementation ManxController {
+@@ -41,6 +49,8 @@ static float manxPadBindingValue(GCExtendedGamepad *pad, ManxPadBinding binding)
+     id<MTLRenderPipelineState> _pipeline;
+     id<MTLTexture> _frameTexture, _wideFrameTexture, _nativeTexture, _performanceTexture;
+     id<MTLCommandBuffer> _frameInFlight;
++    __weak id<MTLTexture> _lastUploadTexture;
++    uint64_t _lastCopiedSequence, _lastUploadedSequence;
+     ManxAudioOutput *_audio;
+     NSMutableData *_bytes;
+     UIStackView *_touch;
+@@ -59,6 +69,14 @@ static float manxPadBindingValue(GCExtendedGamepad *pad, ManxPadBinding binding)
+     double _fpsWindowStart;
+     ManxFrame _shownFrame;
+     unsigned _held;
++    __weak UIViewController *_switchMenu;
++    __weak UIScrollView *_switchScroll;
++    CADisplayLink *_switchMenuClock;
++    NSArray<UIControl *> *_menuControls;
++    NSArray<UIView *> *_menuRows;
++    NSUInteger _menuIndex;
++    unsigned _menuPadPrevious;
++    BOOL _menuPadReady, _menuClosing, _soundTraceEnabled;
+ }
+ 
+ - (void)loadView {
+@@ -213,75 +231,243 @@ static float manxPadBindingValue(GCExtendedGamepad *pad, ManxPadBinding binding)
+     [_audio setGameplayPaused:YES];
+     [self resetFPSReading];
+     [self syncMotion];
+-    UIAlertController *menu = [UIAlertController alertControllerWithTitle:@"리컴프 설정"
+-        message:@"왼쪽 스틱은 항상 사용됩니다. 패드에서 Guide 또는 L1 + R1로 이 메뉴를 엽니다."
+-        preferredStyle:UIAlertControllerStyleAlert];
++    [self presentSwitchSettings];
++}
++
++- (void)finishSwitchSettings:(void (^)(void))next {
++    if (_menuClosing || self.presentedViewController != _switchMenu || !_switchMenu) return;
++    _menuClosing = YES;
++    [_switchMenuClock invalidate];
++    _switchMenuClock = nil;
++    [_switchMenu dismissViewControllerAnimated:YES completion:^{
++        self->_switchMenu = nil;
++        self->_switchScroll = nil;
++        self->_menuControls = nil;
++        self->_menuRows = nil;
++        self->_menuClosing = NO;
++        next();
++    }];
++}
++
++- (void)highlightSwitchMenuRow {
++    if (_menuIndex >= _menuRows.count) return;
++    for (NSUInteger i = 0; i < _menuRows.count; ++i)
++        _menuRows[i].backgroundColor = i == _menuIndex ? UIColor.tertiarySystemFillColor : UIColor.clearColor;
++    UIView *row = _menuRows[_menuIndex];
++    [_switchScroll scrollRectToVisible:[row convertRect:row.bounds toView:_switchScroll] animated:NO];
++}
++
++- (void)presentSwitchSettings {
++    UIViewController *sheet = [UIViewController new];
++    sheet.modalPresentationStyle = UIModalPresentationOverFullScreen;
++    sheet.view.backgroundColor = UIColor.systemBackgroundColor;
++    UIScrollView *scroll = [UIScrollView new];
++    scroll.translatesAutoresizingMaskIntoConstraints = NO;
++    [sheet.view addSubview:scroll];
++    UILayoutGuide *safe = sheet.view.safeAreaLayoutGuide;
++    UIStackView *stack = [UIStackView new];
++    stack.axis = UILayoutConstraintAxisVertical;
++    stack.spacing = 4;
++    stack.translatesAutoresizingMaskIntoConstraints = NO;
++    [scroll addSubview:stack];
++    [NSLayoutConstraint activateConstraints:@[
++        [scroll.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:24],
++        [scroll.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-24],
++        [scroll.topAnchor constraintEqualToAnchor:safe.topAnchor constant:12],
++        [scroll.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12],
++        [stack.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor],
++        [stack.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor],
++        [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor],
++        [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor],
++        [stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor]
++    ]];
++    UILabel *title = [UILabel new];
++    title.text = @"리컴프 설정";
++    title.font = [UIFont preferredFontForTextStyle:UIFontTextStyleTitle2];
++    title.adjustsFontForContentSizeCategory = YES;
++    title.accessibilityTraits = UIAccessibilityTraitHeader;
++    [stack addArrangedSubview:title];
++    UILabel *hint = [UILabel new];
++    hint.text = @"방향키: 이동  ·  A: 선택  ·  B: 계속";
++    hint.textColor = UIColor.secondaryLabelColor;
++    hint.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
++    hint.adjustsFontForContentSizeCategory = YES;
++    hint.numberOfLines = 0;
++    [stack addArrangedSubview:hint];
++
++    NSMutableArray<UIControl *> *controls = [NSMutableArray new];
++    NSMutableArray<UIView *> *rows = [NSMutableArray new];
++    void (^addSwitch)(NSString *, BOOL, void (^)(BOOL)) = ^(NSString *name, BOOL state, void (^changed)(BOOL)) {
++        UILabel *label = [UILabel new];
++        label.text = name;
++        label.numberOfLines = 0;
++        label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
++        label.adjustsFontForContentSizeCategory = YES;
++        label.isAccessibilityElement = NO;
++        UISwitch *toggle = [UISwitch new];
++        toggle.on = state;
++        toggle.accessibilityLabel = name;
++        [toggle setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
++        [toggle addAction:[UIAction actionWithHandler:^(UIAction *action) {
++            UISwitch *sender = (UISwitch *)action.sender;
++            changed(sender.isOn);
++        }] forControlEvents:UIControlEventValueChanged];
++        UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[label, toggle]];
++        row.axis = UILayoutConstraintAxisHorizontal;
++        row.alignment = UIStackViewAlignmentCenter;
++        row.spacing = 12;
++        row.layoutMarginsRelativeArrangement = YES;
++        row.directionalLayoutMargins = NSDirectionalEdgeInsetsMake(0, 12, 0, 12);
++        [row.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
++        [stack addArrangedSubview:row];
++        [controls addObject:toggle];
++        [rows addObject:row];
++    };
++    void (^addButton)(NSString *, void (^)(void)) = ^(NSString *name, void (^selected)(void)) {
++        UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
++        button.configuration = [UIButtonConfiguration tintedButtonConfiguration];
++        [button setTitle:name forState:UIControlStateNormal];
++        [button.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
++        [button addAction:[UIAction actionWithHandler:^(__unused UIAction *action) { selected(); }]
++            forControlEvents:UIControlEventPrimaryActionTriggered];
++        [stack addArrangedSubview:button];
++        [controls addObject:button];
++        [rows addObject:button];
++    };
++
+     typeof(self) __weak weakSelf = self;
+-    [menu addAction:[UIAlertAction actionWithTitle:(_motionEnabled ? @"기울기 조향: 켜짐 (눌러 끄기)" : @"기울기 조향: 꺼짐 (눌러 켜기)")
+-        style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
++    addSwitch(@"기울기 조향", _motionEnabled, ^(BOOL on) {
+         typeof(self) owner = weakSelf;
+         if (!owner) return;
+-        owner->_motionEnabled = !owner->_motionEnabled;
+-        [NSUserDefaults.standardUserDefaults setBool:owner->_motionEnabled forKey:@"manx.motion"];
+-        [owner closeSettings];
+-    }]];
+-    [menu addAction:[UIAlertAction actionWithTitle:@"기울기 중심 재설정 (패드 L3)" style:UIAlertActionStyleDefault
+-        handler:^(__unused UIAlertAction *action) { [weakSelf closeSettings]; }]];
+-    [menu addAction:[UIAlertAction actionWithTitle:@"화면·FPS 설정" style:UIAlertActionStyleDefault
+-        handler:^(__unused UIAlertAction *action) { [weakSelf afterDismissCurrentMenu:^{ [weakSelf openDisplaySettings]; }]; }]];
+-    [menu addAction:[UIAlertAction actionWithTitle:@"컨트롤러 버튼 변경" style:UIAlertActionStyleDefault
+-        handler:^(__unused UIAlertAction *action) { [weakSelf afterDismissCurrentMenu:^{ [weakSelf openControllerMappings]; }]; }]];
+-    [menu addAction:[UIAlertAction actionWithTitle:@"게임 종료" style:UIAlertActionStyleDestructive
+-        handler:^(__unused UIAlertAction *action) { [weakSelf afterDismissCurrentMenu:^{ [weakSelf confirmCleanQuit]; }]; }]];
+-    [menu addAction:[UIAlertAction actionWithTitle:@"계속" style:UIAlertActionStyleCancel
+-        handler:^(__unused UIAlertAction *action) { [weakSelf closeSettings]; }]];
+-    [self presentViewController:menu animated:YES completion:nil];
+-}
+-- (void)openDisplaySettings {
+-    NSString *mode = _shownFrame.width ? [NSString stringWithFormat:@"%@ · %d×%d",
+-        _shownFrame.native ? @"실제 기기 픽셀 렌더링" : (_shownFrame.height == 384 ? @"성능 우선 1× 렌더링" : @"2× 내부 렌더링"), _shownFrame.width, _shownFrame.height] : @"렌더링 대기";
+-    if (_nativeRequested && !_shownFrame.native && _shownFrame.width)
+-        mode = [mode stringByAppendingString:@" (기기 해상도 미적용)"];
+-    UIAlertController *menu = [UIAlertController alertControllerWithTitle:@"화면·FPS 설정"
+-        message:mode preferredStyle:UIAlertControllerStyleAlert];
+-    typeof(self) __weak weakSelf = self;
+-    [menu addAction:[UIAlertAction actionWithTitle:(_smoothDisplay ? @"선명한 픽셀로 표시" : @"부드럽게 확대")
+-        style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
++        owner->_motionEnabled = on;
++        owner->_centered = NO;
++        [NSUserDefaults.standardUserDefaults setBool:on forKey:@"manx.motion"];
++    });
++    addSwitch(@"부드러운 화면 확대", _smoothDisplay, ^(BOOL on) {
+         typeof(self) owner = weakSelf;
+         if (!owner) return;
+-        owner->_smoothDisplay = !owner->_smoothDisplay;
+-        [NSUserDefaults.standardUserDefaults setBool:owner->_smoothDisplay forKey:@"manx.smoothDisplay"];
+-        [owner closeSettings];
+-    }]];
+-    [menu addAction:[UIAlertAction actionWithTitle:@"3D 렌더링 해상도"
+-        style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+-        [weakSelf afterDismissCurrentMenu:^{ [weakSelf openRenderQuality]; }];
+-    }]];
+-    if (_wideFrameTexture) {
+-        [menu addAction:[UIAlertAction actionWithTitle:(_raceWide ? @"레이스 와이드 화면 끄기" : @"레이스 와이드 화면 켜기")
+-            style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+-            typeof(self) owner = weakSelf;
+-            if (!owner) return;
+-            owner->_raceWide = !owner->_raceWide;
+-            [NSUserDefaults.standardUserDefaults setBool:owner->_raceWide forKey:@"manx.raceWide"];
+-            manx_host_set_race_wide(owner->_raceWide);
+-            [owner closeSettings];
+-        }]];
+-    }
+-    [menu addAction:[UIAlertAction actionWithTitle:(_showFPS ? @"FPS 표시 끄기" : @"FPS 표시 켜기")
+-        style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
++        owner->_smoothDisplay = on;
++        [NSUserDefaults.standardUserDefaults setBool:on forKey:@"manx.smoothDisplay"];
++    });
++    if (_wideFrameTexture) addSwitch(@"레이스 와이드 화면", _raceWide, ^(BOOL on) {
++        typeof(self) owner = weakSelf;
++        if (!owner) return;
++        owner->_raceWide = on;
++        manx_host_set_race_wide(on);
++        [NSUserDefaults.standardUserDefaults setBool:on forKey:@"manx.raceWide"];
++    });
++    addSwitch(@"FPS 표시", _showFPS, ^(BOOL on) {
+         typeof(self) owner = weakSelf;
+         if (!owner) return;
+-        owner->_showFPS = !owner->_showFPS;
+-        owner->_fpsLabel.hidden = !owner->_showFPS;
+-        [NSUserDefaults.standardUserDefaults setBool:owner->_showFPS forKey:@"manx.fps"];
++        owner->_showFPS = on;
++        owner->_fpsLabel.hidden = !on;
++        [NSUserDefaults.standardUserDefaults setBool:on forKey:@"manx.fps"];
+         [owner resetFPSReading];
+-        [owner closeSettings];
+-    }]];
+-    [menu addAction:[UIAlertAction actionWithTitle:@"계속" style:UIAlertActionStyleCancel
+-        handler:^(__unused UIAlertAction *action) { [weakSelf closeSettings]; }]];
+-    [self presentViewController:menu animated:YES completion:nil];
++    });
++    addSwitch(@"오디오 진단 기록", _soundTraceEnabled, ^(BOOL on) {
++        typeof(self) owner = weakSelf;
++        if (!owner) return;
++        owner->_soundTraceEnabled = on;
++        sound_trace_set_enabled(on);
++    });
++    addButton(@"오디오 진단 로그 공유", ^{
++        [weakSelf finishSwitchSettings:^{ [weakSelf shareSoundTrace]; }];
++    });
++    addButton(@"기울기 중심 재설정 (패드 L3)", ^{
++        [weakSelf finishSwitchSettings:^{ [weakSelf closeSettings]; }];
++    });
++    addButton(@"3D 렌더링 해상도", ^{
++        [weakSelf finishSwitchSettings:^{ [weakSelf openRenderQuality]; }];
++    });
++    addButton(@"컨트롤러 버튼 변경", ^{
++        [weakSelf finishSwitchSettings:^{ [weakSelf openControllerMappings]; }];
++    });
++    addButton(@"게임 종료", ^{
++        [weakSelf finishSwitchSettings:^{ [weakSelf confirmCleanQuit]; }];
++    });
++    addButton(@"계속", ^{
++        [weakSelf finishSwitchSettings:^{ [weakSelf closeSettings]; }];
++    });
++
++    _switchMenu = sheet;
++    _switchScroll = scroll;
++    _menuControls = controls;
++    _menuRows = rows;
++    _menuIndex = 0;
++    _menuPadPrevious = 0;
++    _menuPadReady = NO;
++    [self presentViewController:sheet animated:YES completion:^{
++        typeof(self) owner = weakSelf;
++        if (!owner || !owner->_switchMenu || owner->_menuClosing) return;
++        if ([owner currentPad]) [owner highlightSwitchMenuRow];
++        owner->_switchMenuClock = [CADisplayLink displayLinkWithTarget:owner selector:@selector(pollSwitchMenu:)];
++        [owner->_switchMenuClock addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
++    }];
+ }
++
++- (void)shareSoundTrace {
++    sound_trace_set_enabled(false);
++    _soundTraceEnabled = NO;
++    NSURL *folder = [NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES];
++    NSString *name = [NSString stringWithFormat:@"ManxTT-Audio-%@.csv", NSUUID.UUID.UUIDString];
++    NSURL *file = [folder URLByAppendingPathComponent:name isDirectory:NO];
++    typeof(self) __weak weakSelf = self;
++    if (!sound_trace_export(file.fileSystemRepresentation)) {
++        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"공유할 로그가 없습니다"
++            message:@"오디오 진단 기록을 켜고 레이스에서 소리를 재현한 뒤 다시 공유해 주세요."
++            preferredStyle:UIAlertControllerStyleAlert];
++        [alert addAction:[UIAlertAction actionWithTitle:@"확인" style:UIAlertActionStyleDefault
++            handler:^(__unused UIAlertAction *action) { [weakSelf closeSettings]; }]];
++        [self presentViewController:alert animated:YES completion:nil];
++        return;
++    }
++    UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[file]
++        applicationActivities:nil];
++    share.popoverPresentationController.sourceView = self.view;
++    share.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
++    share.completionWithItemsHandler = ^(__unused UIActivityType activity, __unused BOOL completed,
++        __unused NSArray *items, __unused NSError *error) {
++        [NSFileManager.defaultManager removeItemAtURL:file error:nil];
++        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf closeSettings]; });
++    };
++    [self presentViewController:share animated:YES completion:nil];
++}
++
++- (void)pollSwitchMenu:(__unused CADisplayLink *)clock {
++    [self updateSwitchSettingsWithPad:[self currentPad]];
++}
++
++- (void)updateSwitchSettingsWithPad:(GCExtendedGamepad *)pad {
++    if (!_switchMenu || _menuClosing || !pad || !_foreground || !_menuControls.count) return;
++    unsigned current = (pad.dpad.up.isPressed ? 1 : 0) | (pad.dpad.down.isPressed ? 2 : 0) |
++        (pad.buttonA.isPressed ? 4 : 0) | (pad.buttonB.isPressed ? 8 : 0);
++    if (!_menuPadReady) {
++        _menuPadReady = current == 0;
++        _menuPadPrevious = current;
++        return;
++    }
++    unsigned pressed = current & ~_menuPadPrevious;
++    _menuPadPrevious = current;
++    if (pressed & 8) {
++        typeof(self) __weak weakSelf = self;
++        [self finishSwitchSettings:^{ [weakSelf closeSettings]; }];
++        return;
++    }
++    if (pressed & 1) _menuIndex = (_menuIndex + _menuControls.count - 1) % _menuControls.count;
++    else if (pressed & 2) _menuIndex = (_menuIndex + 1) % _menuControls.count;
++    if (pressed & 3) [self highlightSwitchMenuRow];
++    if (pressed & 4) {
++        UIControl *control = _menuControls[_menuIndex];
++        if ([control isKindOfClass:UISwitch.class]) {
++            UISwitch *toggle = (UISwitch *)control;
++            [toggle setOn:!toggle.isOn animated:YES];
++            [toggle sendActionsForControlEvents:UIControlEventValueChanged];
++        } else {
++            [control sendActionsForControlEvents:UIControlEventPrimaryActionTriggered];
++        }
++    }
++}
++
+ - (void)openRenderQuality {
+     UIAlertController *menu = [UIAlertController alertControllerWithTitle:@"3D 렌더링 해상도"
+         message:@"레이스 속도가 느리면 성능 우선 1×를 사용하세요. 기기 해상도는 화면에 맞춰 직접 렌더링합니다."
+@@ -423,6 +609,7 @@ static float manxPadBindingValue(GCExtendedGamepad *pad, ManxPadBinding binding)
+ }
+ - (void)pause {
+     _foreground = NO;
++    _menuPadReady = NO;
+     _held = 0;
+     manx_host_set_active(false);
+     [self syncMotion];
+@@ -447,6 +634,8 @@ static float manxPadBindingValue(GCExtendedGamepad *pad, ManxPadBinding binding)
+     _observedPad.buttonHome.pressedChangedHandler = nil;
+     _observedPad.buttonHome.preferredSystemGestureState = GCSystemGestureStateEnabled;
+     _observedPad = pad;
++    _menuPadReady = NO;
++    _menuPadPrevious = 0;
+     _guideWasPressed = NO;
+     _l3WasPressed = NO;
+     /* iOS may still reserve Home; shoulders provide an in-game fallback. */
+@@ -509,8 +698,9 @@ static float manxPadBindingValue(GCExtendedGamepad *pad, ManxPadBinding binding)
+     [self updateInputs];
+     ManxFrame frame = {0};
+     if (!_pipeline || (_frameInFlight && _frameInFlight.status < MTLCommandBufferStatusCompleted) ||
+-        !manx_host_copy_frame(_bytes.mutableBytes, &frame))
++        !manx_host_copy_frame_cached(_bytes.mutableBytes, &frame, _lastCopiedSequence))
+         return;
++    _lastCopiedSequence = frame.sequence;
+     const int frameWidth = frame.width, frameHeight = frame.height;
+     CGSize size = view.drawableSize;
+     id<MTLTexture> activeTexture = frameWidth == ManxWideWidth ? _wideFrameTexture : _frameTexture;
+@@ -552,8 +742,12 @@ static float manxPadBindingValue(GCExtendedGamepad *pad, ManxPadBinding binding)
+     id<CAMetalDrawable> drawable = view.currentDrawable;
+     if (!pass || !drawable)
+         return;
+-    [activeTexture replaceRegion:MTLRegionMake2D(0, 0, frameWidth, frameHeight) mipmapLevel:0
+-                  withBytes:_bytes.bytes bytesPerRow:frameWidth * 4];
++    if (_lastUploadTexture != activeTexture || _lastUploadedSequence != frame.sequence) {
++        [activeTexture replaceRegion:MTLRegionMake2D(0, 0, frameWidth, frameHeight) mipmapLevel:0
++                      withBytes:_bytes.bytes bytesPerRow:frameWidth * 4];
++        _lastUploadTexture = activeTexture;
++        _lastUploadedSequence = frame.sequence;
++    }
+     id<MTLCommandBuffer> commands = [_commands commandBuffer];
+     id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+     const double scale = frame.native ? 1.0 : fmin(size.width / frameWidth, size.height / frameHeight);
+diff --git a/ports/manx_ios/native/NativePlatform.c b/ports/manx_ios/native/NativePlatform.c
+index 63c1c06..c8481a3 100644
+--- a/ports/manx_ios/native/NativePlatform.c
++++ b/ports/manx_ios/native/NativePlatform.c
+@@ -93,18 +93,24 @@ void manx_host_set_input(ManxInput next)
+     pthread_mutex_unlock(&lock);
+ }
+ 
+-bool manx_host_copy_frame(uint8_t *destination, ManxFrame *info)
++bool manx_host_copy_frame_cached(uint8_t *destination, ManxFrame *info, uint64_t previous_sequence)
+ {
+     pthread_mutex_lock(&lock);
+     bool available = ready;
+     if (available) {
+         *info = frameInfo;
+-        memcpy(destination, frame, (size_t)info->width * info->height * 4);
++        if (!previous_sequence || previous_sequence != info->sequence)
++            memcpy(destination, frame, (size_t)info->width * info->height * 4);
+     }
+     pthread_mutex_unlock(&lock);
+     return available;
+ }
+ 
++bool manx_host_copy_frame(uint8_t *destination, ManxFrame *info)
++{
++    return manx_host_copy_frame_cached(destination, info, 0);
++}
++
+ void manx_host_request_stop(void)
+ {
+     pthread_mutex_lock(&lock);
+diff --git a/ports/manx_ios/native/NativePlatform.h b/ports/manx_ios/native/NativePlatform.h
+index b301fb4..db24d19 100644
+--- a/ports/manx_ios/native/NativePlatform.h
++++ b/ports/manx_ios/native/NativePlatform.h
+@@ -10,6 +10,8 @@ void manx_host_set_active(bool active);
+ void manx_host_set_input(ManxInput input);
+ typedef struct { int width, height; bool native; uint64_t sequence; } ManxFrame;
+ bool manx_host_copy_frame(uint8_t *frame, ManxFrame *info);
++/* Updates metadata every time; caller retains bytes from previous_sequence. */
++bool manx_host_copy_frame_cached(uint8_t *frame, ManxFrame *info, uint64_t previous_sequence);
+ void manx_host_set_native_target(unsigned width, unsigned height);
+ void manx_host_set_race_wide(bool enabled);
+ /* 1 = performance (default), 2 = previous 2x quality; native overrides both. */
+diff --git a/src/sound.c b/src/sound.c
+index 4ed503e..e424c15 100644
+--- a/src/sound.c
++++ b/src/sound.c
+@@ -11,6 +11,110 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
++#ifdef MANX_LOCAL_SCSP
++#include <pthread.h>
++#include <stdatomic.h>
++#include <time.h>
++
++enum { TRACE_CAPACITY = 32768, TRACE_WINDOW_SECONDS = 12 };
++enum SoundTraceKind { TraceTx, TraceRx, TracePcm, TraceOutput };
++typedef struct {
++    uint64_t us;
++    uint16_t a, b;
++    uint8_t kind;
++} SoundTraceEvent;
++static SoundTraceEvent s_trace[TRACE_CAPACITY];
++static pthread_mutex_t s_trace_lock = PTHREAD_MUTEX_INITIALIZER;
++static atomic_bool s_trace_on;
++static atomic_uint s_trace_contended;
++static size_t s_trace_next, s_trace_count;
++static uint64_t s_trace_start;
++
++static uint64_t trace_now_us(void)
++{
++    struct timespec ts;
++    if (clock_gettime(CLOCK_MONOTONIC, &ts)) return 0;
++    return (uint64_t)ts.tv_sec * UINT64_C(1000000) + (uint64_t)ts.tv_nsec / 1000;
++}
++
++static bool trace_enabled(void)
++{
++    return atomic_load_explicit(&s_trace_on, memory_order_relaxed);
++}
++
++static void trace_event(enum SoundTraceKind kind, unsigned a, unsigned b)
++{
++    if (!trace_enabled()) return;
++    if (pthread_mutex_trylock(&s_trace_lock)) {
++        atomic_fetch_add_explicit(&s_trace_contended, 1, memory_order_relaxed);
++        return;
++    }
++    if (trace_enabled()) {
++        uint64_t now = trace_now_us();
++        s_trace[s_trace_next] = (SoundTraceEvent){now, a, b, kind};
++        s_trace_next = (s_trace_next + 1) % TRACE_CAPACITY;
++        if (s_trace_count < TRACE_CAPACITY) ++s_trace_count;
++    }
++    pthread_mutex_unlock(&s_trace_lock);
++}
++
++void sound_trace_set_enabled(bool enabled)
++{
++    pthread_mutex_lock(&s_trace_lock);
++    if (enabled && !trace_enabled()) {
++        s_trace_next = s_trace_count = 0;
++        s_trace_start = trace_now_us();
++        atomic_store_explicit(&s_trace_contended, 0, memory_order_relaxed);
++    }
++    atomic_store_explicit(&s_trace_on, enabled, memory_order_relaxed);
++    pthread_mutex_unlock(&s_trace_lock);
++}
++
++bool sound_trace_export(const char *path)
++{
++    if (!path || !*path) return false;
++    SoundTraceEvent *copy = malloc(sizeof s_trace);
++    if (!copy) return false;
++    pthread_mutex_lock(&s_trace_lock);
++    const size_t start = (s_trace_next + TRACE_CAPACITY - s_trace_count) % TRACE_CAPACITY;
++    const size_t count = s_trace_count;
++    const unsigned lost = atomic_load_explicit(&s_trace_contended, memory_order_relaxed);
++    const uint64_t traceStart = s_trace_start;
++    for (size_t i = 0; i < count; ++i) copy[i] = s_trace[(start + i) % TRACE_CAPACITY];
++    pthread_mutex_unlock(&s_trace_lock);
++    if (!count) { free(copy); return false; }
++    const uint64_t newest = copy[count - 1].us;
++    const uint64_t window = TRACE_WINDOW_SECONDS * UINT64_C(1000000);
++    FILE *out = fopen(path, "w");
++    if (!out) { free(copy); return false; }
++    static const char *const names[] = {"uart_tx", "uart_rx", "pcm", "output"};
++    bool ok = fprintf(out, "# Manx audio trace v1; skipped_due_to_contention=%u\n"
++                          "# uart_tx fields: byte,accepted; uart_rx: byte,0\n"
++                          "# pcm: frames,peak_abs; output: requested_frames,copied_frames\n"
++                          "time_us,event,value1,value2\n", lost) >= 0;
++    for (size_t i = 0; i < count && ok; ++i) {
++        const SoundTraceEvent e = copy[i];
++        if (newest > e.us && newest - e.us > window) continue;
++        ok = fprintf(out, "%llu,%s,%u,%u\n",
++                     (unsigned long long)(e.us >= traceStart ? e.us - traceStart : 0),
++                     names[e.kind], (unsigned)e.a, (unsigned)e.b) >= 0;
++    }
++    if (fclose(out)) ok = false;
++    if (!ok) remove(path);
++    free(copy);
++    return ok;
++}
++
++void sound_trace_note_output(unsigned requested, unsigned copied)
++{
++    trace_event(TraceOutput, requested, copied);
++}
++#else
++void sound_trace_set_enabled(bool enabled) { (void)enabled; }
++bool sound_trace_export(const char *path) { (void)path; return false; }
++void sound_trace_note_output(unsigned requested, unsigned copied) { (void)requested; (void)copied; }
++#endif
++
+ /* UART state (i8251) */
+ static uint8_t s_uart_data = 0;
+ static uint8_t s_uart_status = 0x05; /* TxRDY=1, TxEmpty=1 */
+@@ -84,8 +188,11 @@ void uart_write(uint32_t offset, uint8_t data)
+         /* Data register - send byte to sound CPU */
+         s_uart_data = data;
+ #ifdef MANX_LOCAL_SCSP
+-        if (s_scsp_active && !manx_scsp_write(data))
+-            fputs("[sound] SCSP TX queue full\n", stderr);
++        if (s_scsp_active) {
++            const bool accepted = manx_scsp_write(data);
++            trace_event(TraceTx, data, accepted);
++            if (!accepted) fputs("[sound] SCSP TX queue full\n", stderr);
++        }
+ #endif
+ 
+         /* Report transmitter readiness to the main board. The local backend
+@@ -101,8 +208,12 @@ uint8_t uart_read(uint32_t offset)
+ {
+ #ifdef MANX_LOCAL_SCSP
+     if (s_scsp_active) {
+-        if (offset == 0)
+-            return manx_scsp_read();
++        if (offset == 0) {
++            const bool ready = manx_scsp_rx_ready();
++            const uint8_t value = manx_scsp_read();
++            if (ready) trace_event(TraceRx, value, 0);
++            return value;
++        }
+         return s_uart_status | (manx_scsp_rx_ready() ? 0x02 : 0);
+     }
+ #endif
+@@ -132,6 +243,14 @@ void sound_generate_samples(int16_t *buffer, int num_samples)
+ #ifdef MANX_LOCAL_SCSP
+     if (s_scsp_active) {
+         manx_scsp_render(buffer, (unsigned)num_samples);
++        if (trace_enabled()) {
++            unsigned peak = 0;
++            for (int i = 0; i < num_samples * 2; ++i) {
++                const unsigned value = (unsigned)abs((int)buffer[i]);
++                if (value > peak) peak = value;
++            }
++            trace_event(TracePcm, (unsigned)num_samples, peak);
++        }
+         if (manx_scsp_rx_ready())
+             irq_raise(IRQ_SOUND);
+         return;
