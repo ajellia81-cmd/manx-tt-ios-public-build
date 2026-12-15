@@ -84,7 +84,7 @@ jobs:
           test -n "$GH_TOKEN"
           test "$(gh api "repos/$repo" --jq .visibility 2>private.log)" = private
           test "$(gh api "repos/$repo" --jq .permissions.push 2>private.log)" = true
-      - name: Apply pinned private v0.14 source overlay
+      - name: Apply pinned private v0.15 source overlay
         env:
           GH_TOKEN: ${{ secrets.MANX_INPUT_READ_TOKEN }}
         run: |
@@ -96,7 +96,7 @@ jobs:
           test -n "$GH_TOKEN" || fail read-credential-unavailable
           visibility=$(gh api "repos/$repo" --jq .visibility 2>overlay-private.log) || fail repository-access
           test "$visibility" = private || fail unexpected-repository-visibility
-          blob=895e6d01c5b0e8f2df3d53cba39a1a3d087c0fdd
+          blob=755e1cf288c4c2ceca1e229430e5cdc476952a1a
           gh api -H 'Accept: application/vnd.github+json' "repos/$repo/git/blobs/$blob" >overlay-blob.json 2>overlay-private.log || fail private-blob-access
           python3 - "$blob" >overlay-private.log 2>&1 <<'DECODE' || fail private-blob-verification
           import base64
@@ -110,33 +110,35 @@ jobs:
               raise ValueError('Unexpected Git blob API response size')
           obj=json.loads(payload.read_bytes())
           expected=sys.argv[1]
-          if obj.get('sha')!=expected or obj.get('encoding')!='base64' or obj.get('size')!=90708:
+          if obj.get('sha')!=expected or obj.get('encoding')!='base64' or obj.get('size')!=92345:
               raise ValueError('Unexpected Git blob API metadata')
           encoded=''.join(obj['content'].splitlines())
           raw=base64.b64decode(encoded,validate=True)
-          if len(raw)!=90708:
+          if len(raw)!=92345:
               raise ValueError('Unexpected Git blob length')
           git_id=hashlib.sha1(f'blob {len(raw)}\0'.encode('ascii')+raw).hexdigest()
           digest=hashlib.sha256(raw).hexdigest()
-          if git_id!=expected or digest!='d5d070f3da10863a3c25f0a5f2011ce89e6013ec2426f9d1f13910b62adfa0f4':
+          if git_id!=expected or digest!='5a391ebfcdfe69b19a5992fc64a992468a68cabaffc417abd7e8aabbe4e796f8':
               raise ValueError('Unexpected Git object identity')
-          Path('v014-source.patch').write_bytes(raw)
+          Path('v015-source.patch').write_bytes(raw)
           DECODE
           rm -f overlay-blob.json
           test "$(shasum -a 256 source/src/geometry.c | cut -d' ' -f1)" = c1686324838fa65b7168301292bee1be78d60439051268ce2229d95c2db9edbc || fail wrong-v011-source
-          git -C source apply --check ../v014-source.patch >overlay-private.log 2>&1 || fail baseline-mismatch
-          git -C source apply ../v014-source.patch >overlay-private.log 2>&1 || fail overlay-apply
+          git -C source apply --check ../v015-source.patch >overlay-private.log 2>&1 || fail baseline-mismatch
+          git -C source apply ../v015-source.patch >overlay-private.log 2>&1 || fail overlay-apply
           test "$(shasum -a 256 source/src/manx_tile.metal | cut -d' ' -f1)" = 76cab68a9b52c5b8005f9a2e64420a2721e2ad3d5c6c1f86fc8d340c5bb16532 || fail wrong-metal-source
           (cd source && cc -std=c17 -Wall -Wextra -Werror -I ports/manx_ios/native tests/headless/test_manx_touch_tilt_reset.c -lm -o "$RUNNER_TEMP/manx-private/test-manx-touch-tilt-reset")
           "$RUNNER_TEMP/manx-private/test-manx-touch-tilt-reset"
-          rm -f v014-source.patch overlay-private.log
+          (cd source && cc -std=c17 -Wall -Wextra -Werror -I ports/manx_ios/native tests/headless/test_manx_low_tilt.c -lm -o "$RUNNER_TEMP/manx-private/test-manx-low-tilt")
+          "$RUNNER_TEMP/manx-private/test-manx-low-tilt"
+          rm -f v015-source.patch overlay-private.log
           # Version the packaged app, not the public workflow checkout.
           python3 - <<'VERSION'
           from pathlib import Path
           p=Path('source/ports/manx_ios/native/build_iphoneos.sh')
           s=p.read_text()
           old='CFBundleVersion="2", CFBundleShortVersionString="0.2"'
-          new='CFBundleVersion="14", CFBundleShortVersionString="0.14"'
+          new='CFBundleVersion="15", CFBundleShortVersionString="0.15"'
           if s.count(old)!=1 or new in s:
               raise SystemExit('Manx bundle metadata baseline mismatch')
           p.write_text(s.replace(old,new))
@@ -298,11 +300,11 @@ jobs:
           with zipfile.ZipFile('output/ManxTT-RevD-Twin-unsigned.ipa') as ipa:
               runpy.run_path('source/ports/manx_ios/native/verify_iphoneos.py')['verify'](ipa.read(app+'ManxTT'))
               metadata=plistlib.loads(ipa.read(app+'Info.plist'))
-              if (metadata.get('CFBundleVersion'),metadata.get('CFBundleShortVersionString'))!=('14','0.14'):
+              if (metadata.get('CFBundleVersion'),metadata.get('CFBundleShortVersionString'))!=('15','0.15'):
                   raise SystemExit('Unexpected Manx packaged bundle version')
               if any(ipa.getinfo(app+n).file_size<=0 for n in ('default.metallib','ManxTiles.metallib')):
                   raise SystemExit('Missing packaged Metal library')
-          print('Manx IPA metadata verified: 0.14 (14); GPU-only iPhoneOS executable and both Metal libraries verified.')
+          print('Manx IPA metadata verified: 0.15 (15); GPU-only iPhoneOS executable and both Metal libraries verified.')
           BUNDLE
       - name: Deliver and verify the private IPA
         env:
