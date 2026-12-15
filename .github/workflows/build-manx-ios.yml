@@ -2,10 +2,6 @@ name: Manx TT private iPhoneOS build
 on:
   workflow_dispatch:
     inputs:
-      overlay_asset_id:
-        description: Asset ID of the independently approved private v0.12 source patch
-        required: true
-        type: string
       input_asset_id:
         description: Asset ID of the approved private input ZIP
         required: true
@@ -91,23 +87,42 @@ jobs:
       - name: Apply pinned private v0.12 source overlay
         env:
           GH_TOKEN: ${{ secrets.MANX_INPUT_READ_TOKEN }}
-          OVERLAY_ID: ${{ inputs.overlay_asset_id }}
-          GAME_ID: ${{ inputs.input_asset_id }}
         run: |
           set -euo pipefail
           umask 077
           cd "$RUNNER_TEMP/manx-private"
           repo=ajellia81-cmd/manx-tt-ios-private
           fail() { printf '::error::Manx private overlay: %s\n' "$1"; exit 1; }
-          [[ "$OVERLAY_ID" =~ ^[0-9]+$ && "$OVERLAY_ID" != "$GAME_ID" ]] || fail invalid-overlay-id
           test -n "$GH_TOKEN" || fail read-credential-unavailable
           visibility=$(gh api "repos/$repo" --jq .visibility 2>overlay-private.log) || fail repository-access
           test "$visibility" = private || fail unexpected-repository-visibility
-          size=$(gh api "repos/$repo/releases/assets/$OVERLAY_ID" --jq .size 2>overlay-private.log) || fail asset-metadata-access
-          test "$size" = 79739 || fail unexpected-source-size
-          gh api -H 'Accept: application/octet-stream' "repos/$repo/releases/assets/$OVERLAY_ID" >v012-source.patch 2>overlay-private.log || fail source-download
-          test "$(wc -c <v012-source.patch | tr -d '[:space:]')" = "$size" || fail downloaded-size-mismatch
-          test "$(shasum -a 256 v012-source.patch | cut -d' ' -f1)" = fbfd5b80669c8f9be3ae555859c4674ee83f7fd02070ebfb60f1082bcd80b975 || fail downloaded-digest-mismatch
+          blob=de937b3663af9b2816d61517d7f895317f8e3442
+          gh api -H 'Accept: application/vnd.github+json' "repos/$repo/git/blobs/$blob" >overlay-blob.json 2>overlay-private.log || fail private-blob-access
+          python3 - "$blob" >overlay-private.log 2>&1 <<'DECODE' || fail private-blob-verification
+          import base64
+          import hashlib
+          import json
+          from pathlib import Path
+          import sys
+
+          payload=Path('overlay-blob.json')
+          if payload.stat().st_size>160000:
+              raise ValueError('Unexpected Git blob API response size')
+          obj=json.loads(payload.read_bytes())
+          expected=sys.argv[1]
+          if obj.get('sha')!=expected or obj.get('encoding')!='base64' or obj.get('size')!=79739:
+              raise ValueError('Unexpected Git blob API metadata')
+          encoded=''.join(obj['content'].splitlines())
+          raw=base64.b64decode(encoded,validate=True)
+          if len(raw)!=79739:
+              raise ValueError('Unexpected Git blob length')
+          git_id=hashlib.sha1(f'blob {len(raw)}\0'.encode('ascii')+raw).hexdigest()
+          digest=hashlib.sha256(raw).hexdigest()
+          if git_id!=expected or digest!='fbfd5b80669c8f9be3ae555859c4674ee83f7fd02070ebfb60f1082bcd80b975':
+              raise ValueError('Unexpected Git object identity')
+          Path('v012-source.patch').write_bytes(raw)
+          DECODE
+          rm -f overlay-blob.json
           test "$(shasum -a 256 source/src/geometry.c | cut -d' ' -f1)" = c1686324838fa65b7168301292bee1be78d60439051268ce2229d95c2db9edbc || fail wrong-v011-source
           git -C source apply --check ../v012-source.patch >overlay-private.log 2>&1 || fail baseline-mismatch
           git -C source apply ../v012-source.patch >overlay-private.log 2>&1 || fail overlay-apply
