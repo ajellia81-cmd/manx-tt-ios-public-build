@@ -1,0 +1,926 @@
+--- a/ports/manx_ios/native/NativeMain.m
++++ b/ports/manx_ios/native/NativeMain.m
+@@ -7,6 +7,7 @@
+ #import "NativePlatform.h"
+ #import "ManxAudioOutput.h"
+ #import "ManxInputPolicy.h"
++#import "ManxPerfTrace.h"
+ #import "model2recomp/sound.h"
+ 
+ typedef NS_ENUM(NSInteger, ManxPadBinding) {
+@@ -35,9 +36,82 @@
+     return fminf(1.0f, fmaxf(0.0f, button.value));
+ }
+ 
++@interface ManxTouchSteering : UIControl
++@property(nonatomic, readonly) double axis;
++@property(nonatomic, readonly, getter=isEngaged) BOOL engaged;
++- (void)resetAxis;
++@end
++
++@implementation ManxTouchSteering {
++    UIView *_rail, *_knob;
++    double _axis;
++    BOOL _engaged;
++}
++- (instancetype)initWithFrame:(CGRect)frame {
++    self = [super initWithFrame:frame];
++    if (!self) return nil;
++    self.isAccessibilityElement = YES;
++    self.accessibilityLabel = @"아날로그 조향";
++    self.accessibilityHint = @"좌우로 드래그해 조향하고 손을 떼면 중앙으로 돌아옵니다.";
++    self.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.55];
++    self.layer.cornerRadius = 14;
++    _rail = [UIView new];
++    _rail.backgroundColor = [UIColor colorWithWhite:0.95 alpha:0.48];
++    _rail.layer.cornerRadius = 2;
++    _rail.userInteractionEnabled = NO;
++    [self addSubview:_rail];
++    _knob = [UIView new];
++    _knob.backgroundColor = [UIColor colorWithWhite:0.95 alpha:0.88];
++    _knob.layer.cornerRadius = 15;
++    _knob.userInteractionEnabled = NO;
++    [self addSubview:_knob];
++    return self;
++}
++- (double)axis { return _axis; }
++- (BOOL)isEngaged { return _engaged; }
++- (CGFloat)travel { return MAX(1, CGRectGetWidth(self.bounds) * 0.5 - 21); }
++- (void)layoutSubviews {
++    [super layoutSubviews];
++    const CGFloat x = CGRectGetMidX(self.bounds), y = CGRectGetMidY(self.bounds), travel = self.travel;
++    _rail.frame = CGRectMake(x - travel, y - 2, travel * 2, 4);
++    _knob.frame = CGRectMake(x + _axis * travel - 15, y - 15, 30, 30);
++}
++- (void)setFromTouch:(UITouch *)touch {
++    _axis = manx_touch_axis([touch locationInView:self].x, CGRectGetMidX(self.bounds), self.travel);
++    [self setNeedsLayout];
++}
++- (BOOL)beginTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
++    (void)event;
++    _engaged = YES;
++    [self setFromTouch:touch];
++    return YES;
++}
++- (BOOL)continueTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
++    (void)event;
++    if (!_engaged) return NO;
++    [self setFromTouch:touch];
++    return YES;
++}
++- (void)endTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
++    (void)touch; (void)event;
++    [self resetAxis];
++}
++- (void)cancelTrackingWithEvent:(UIEvent *)event {
++    (void)event;
++    [self resetAxis];
++}
++- (void)resetAxis {
++    if (!_engaged && _axis == 0) return;
++    _engaged = NO;
++    _axis = 0;
++    [self setNeedsLayout];
++}
++@end
++
+ @interface ManxController : UIViewController <MTKViewDelegate>
+ - (void)presentSwitchSettings;
+ - (void)shareSoundTrace;
++- (void)shareDiagnosticTraceForPerformance:(BOOL)performance;
+ - (void)openRenderQuality;
+ - (void)openControllerMappings;
+ - (void)confirmCleanQuit;
+@@ -54,7 +128,8 @@
+     uint64_t _lastCopiedSequence, _lastUploadedSequence;
+     ManxAudioOutput *_audio;
+     NSMutableData *_bytes;
+-    NSArray<UIStackView *> *_touchGroups;
++    NSArray<UIView *> *_touchGroups;
++    ManxTouchSteering *_touchSteering;
+     UIButton *_settingsButton;
+     UILabel *_fpsLabel;
+     CMMotionManager *_motion;
+@@ -77,7 +152,7 @@
+     NSArray<UIView *> *_menuRows;
+     NSUInteger _menuIndex;
+     unsigned _menuPadPrevious;
+-    BOOL _menuPadReady, _menuClosing, _soundTraceEnabled;
++    BOOL _menuPadReady, _menuClosing, _soundTraceEnabled, _performanceTraceEnabled;
+ }
+ 
+ - (void)loadView {
+@@ -122,22 +197,22 @@
+     _wideFrameTexture = [view.device newTextureWithDescriptor:texture];
+     if (!_wideFrameTexture) manx_host_set_race_wide(NO);
+     self.view = view;
+-    UIStackView *steering = [UIStackView new];
++    _touchSteering = [[ManxTouchSteering alloc] initWithFrame:CGRectZero];
++    _touchSteering.translatesAutoresizingMaskIntoConstraints = NO;
++    [view addSubview:_touchSteering];
+     UIStackView *pedals = [UIStackView new];
+     UIStackView *cabinet = [UIStackView new];
+-    _touchGroups = @[steering, pedals, cabinet];
+-    for (UIStackView *group in _touchGroups) {
++    _touchGroups = @[_touchSteering, pedals, cabinet];
++    for (UIStackView *group in @[pedals, cabinet]) {
+         group.spacing = 8;
+         group.distribution = UIStackViewDistributionFillEqually;
+         group.translatesAutoresizingMaskIntoConstraints = NO;
+         [view addSubview:group];
+     }
+-    NSArray<NSString *> *titles = @[@"◀", @"▶", @"브레이크", @"가속", @"코인", @"시작"];
+-    NSArray<NSString *> *labels = @[@"왼쪽 조향", @"오른쪽 조향", @"브레이크", @"가속", @"코인", @"시작"];
++    NSArray<NSString *> *titles = @[@"브레이크", @"가속", @"코인", @"시작"];
+     for (NSUInteger i = 0; i < titles.count; ++i) {
+         UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+-        button.tag = 1 << i;
+-        button.accessibilityLabel = labels[i];
++        button.tag = 1 << (i + 2);
+         UIButtonConfiguration *configuration = [UIButtonConfiguration tintedButtonConfiguration];
+         configuration.title = titles[i];
+         configuration.contentInsets = NSDirectionalEdgeInsetsMake(4, 3, 4, 3);
+@@ -145,9 +220,9 @@
+         [button addTarget:self action:@selector(down:) forControlEvents:UIControlEventTouchDown];
+         [button addTarget:self action:@selector(up:) forControlEvents:UIControlEventTouchUpInside |
+             UIControlEventTouchUpOutside | UIControlEventTouchCancel | UIControlEventTouchDragExit];
+-        UIStackView *group = _touchGroups[i / 2];
++        UIStackView *group = i < 2 ? pedals : cabinet;
+         [group addArrangedSubview:button];
+-        [button.widthAnchor constraintEqualToConstant:i < 2 ? 60 : (i < 4 ? 74 : 48)].active = YES;
++        [button.widthAnchor constraintEqualToConstant:i < 2 ? 74 : 48].active = YES;
+     }
+     _settingsButton = [UIButton buttonWithType:UIButtonTypeSystem];
+     _settingsButton.configuration = [UIButtonConfiguration tintedButtonConfiguration];
+@@ -166,9 +241,10 @@
+     [view addSubview:_fpsLabel];
+     UILayoutGuide *safe = view.safeAreaLayoutGuide;
+     [NSLayoutConstraint activateConstraints:@[
+-        [steering.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:12],
+-        [steering.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12],
+-        [steering.heightAnchor constraintEqualToConstant:56],
++        [_touchSteering.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:12],
++        [_touchSteering.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12],
++        [_touchSteering.widthAnchor constraintEqualToConstant:128],
++        [_touchSteering.heightAnchor constraintEqualToConstant:56],
+         [pedals.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12],
+         [pedals.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12],
+         [pedals.heightAnchor constraintEqualToConstant:56],
+@@ -205,7 +281,8 @@
+             self->_gameEnded = YES;
+             [self pause];
+             self->_settingsButton.hidden = YES;
+-            for (UIStackView *group in self->_touchGroups) group.hidden = YES;
++            [self->_touchSteering resetAxis];
++            for (UIView *group in self->_touchGroups) group.hidden = YES;
+             self->_fpsLabel.hidden = YES;
+             if (self->_quitRequested) {
+                 UIAlertController *done = [UIAlertController alertControllerWithTitle:@"게임 종료"
+@@ -234,6 +311,7 @@
+ - (void)closeSettings {
+     _settingsOpen = NO;
+     _held = 0;
++    [_touchSteering resetAxis];
+     _centered = NO;
+     [self syncMotion];
+     [_audio setGameplayPaused:NO];
+@@ -243,6 +321,7 @@
+     if (_settingsOpen || !_foreground || _gameEnded || _quitRequested || self.presentedViewController || !self.view.window) return;
+     _settingsOpen = YES;
+     _held = 0;
++    [_touchSteering resetAxis];
+     manx_host_set_input((ManxInput){.steering = 128});
+     manx_host_set_active(false);
+     [_audio setGameplayPaused:YES];
+@@ -438,6 +517,15 @@
+     addButton(@"오디오 진단 로그 공유", ^{
+         [weakSelf finishSwitchSettings:^{ [weakSelf shareSoundTrace]; }];
+     });
++    addSwitch(@"성능 진단 기록", _performanceTraceEnabled, ^(BOOL on) {
++        typeof(self) owner = weakSelf;
++        if (!owner) return;
++        owner->_performanceTraceEnabled = on;
++        manx_perf_set_enabled(on);
++    });
++    addButton(@"성능 진단 로그 공유", ^{
++        [weakSelf finishSwitchSettings:^{ [weakSelf shareDiagnosticTraceForPerformance:YES]; }];
++    });
+     addButton(@"기울기 중심 재설정 (패드 L3)", ^{
+         [weakSelf finishSwitchSettings:^{ [weakSelf closeSettings]; }];
+     });
+@@ -470,16 +558,26 @@
+     }];
+ }
+ 
+-- (void)shareSoundTrace {
+-    sound_trace_set_enabled(false);
+-    _soundTraceEnabled = NO;
++- (void)shareSoundTrace { [self shareDiagnosticTraceForPerformance:NO]; }
++- (void)shareDiagnosticTraceForPerformance:(BOOL)performance {
++    if (performance) {
++        manx_perf_set_enabled(false);
++        _performanceTraceEnabled = NO;
++    } else {
++        sound_trace_set_enabled(false);
++        _soundTraceEnabled = NO;
++    }
+     NSURL *folder = [NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES];
+-    NSString *name = [NSString stringWithFormat:@"ManxTT-Audio-%@.csv", NSUUID.UUID.UUIDString];
++    NSString *name = [NSString stringWithFormat:@"ManxTT-%@-%@.csv",
++        performance ? @"Performance" : @"Audio", NSUUID.UUID.UUIDString];
+     NSURL *file = [folder URLByAppendingPathComponent:name isDirectory:NO];
+     typeof(self) __weak weakSelf = self;
+-    if (!sound_trace_export(file.fileSystemRepresentation)) {
++    const BOOL exported = performance ? manx_perf_export(file.fileSystemRepresentation) :
++        sound_trace_export(file.fileSystemRepresentation);
++    if (!exported) {
+         UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"공유할 로그가 없습니다"
+-            message:@"오디오 진단 기록을 켜고 레이스에서 소리를 재현한 뒤 다시 공유해 주세요."
++            message:(performance ? @"성능 진단 기록을 켜고 느려지는 구간을 플레이한 뒤 공유해 주세요." :
++                @"오디오 진단 기록을 켜고 레이스에서 소리를 재현한 뒤 다시 공유해 주세요.")
+             preferredStyle:UIAlertControllerStyleAlert];
+         [alert addAction:[UIAlertAction actionWithTitle:@"확인" style:UIAlertActionStyleDefault
+             handler:^(__unused UIAlertAction *action) { [weakSelf closeSettings]; }]];
+@@ -676,6 +774,7 @@
+     _foreground = NO;
+     _menuPadReady = NO;
+     _held = 0;
++    [_touchSteering resetAxis];
+     manx_host_set_active(false);
+     [self syncMotion];
+     ((MTKView *)self.view).paused = YES;
+@@ -693,8 +792,11 @@
+ - (void)syncController:(GCExtendedGamepad *)pad {
+     BOOL connected = pad != nil;
+     BOOL hideTouch = connected || _gameEnded || _quitRequested;
+-    if (_touchGroups.firstObject.hidden != hideTouch) _held = 0;
+-    for (UIStackView *group in _touchGroups) group.hidden = hideTouch;
++    if (_touchGroups.firstObject.hidden != hideTouch) {
++        _held = 0;
++        [_touchSteering resetAxis];
++    }
++    for (UIView *group in _touchGroups) group.hidden = hideTouch;
+     _settingsButton.hidden = hideTouch;
+     if (_observedPad == pad) return;
+     _observedPad.buttonHome.pressedChangedHandler = nil;
+@@ -729,8 +831,7 @@
+     if (l3 && !_l3WasPressed && _foreground && !_settingsOpen) _centered = NO;
+     _l3WasPressed = l3;
+     if (!_foreground || _settingsOpen) return;
+-    int discrete = pad ? ((int)pad.dpad.right.isPressed - (int)pad.dpad.left.isPressed)
+-                       : (!!(_held & 2) - !!(_held & 1));
++    int discrete = (int)pad.dpad.right.isPressed - (int)pad.dpad.left.isPressed;
+     const double leftStick = pad ? pad.leftThumbstick.xAxis.value : 0;
+     double tilt = 0;
+     BOOL haveTilt = NO;
+@@ -749,7 +850,8 @@
+         tilt = copysign(fmin(1, fmax(0, fabs(delta) - 1.5) / 13.5), delta);
+         haveTilt = YES;
+     }
+-    const double lean = manx_choose_lean(leftStick, discrete, tilt, haveTilt);
++    const double lean = pad ? manx_choose_lean(leftStick, discrete, tilt, haveTilt)
++                            : manx_choose_touch_lean(_touchSteering.axis, _touchSteering.isEngaged, tilt, haveTilt);
+     ManxInput input = {
+         .gas = pad ? lround(255 * manxPadBindingValue(pad, _bindings[0])) : (_held & 8 ? 255 : 0),
+         .brake = pad ? lround(255 * manxPadBindingValue(pad, _bindings[1])) : (_held & 4 ? 255 : 0),
+--- a/ports/manx_ios/native/ManxInputPolicy.h
++++ b/ports/manx_ios/native/ManxInputPolicy.h
+@@ -20,6 +20,22 @@
+     if (discrete) return discrete < 0 ? -1.0 : 1.0;
+     return tilt_available ? manx_clamp_axis(tilt) : 0;
+ }
++/* Horizontal distance from the visual center, normalized to knob travel. */
++static inline double manx_touch_axis(double position, double center, double travel)
++{
++    if (!isfinite(position) || !isfinite(center) || !isfinite(travel) || travel <= 0) return 0;
++    const double raw = manx_clamp_axis((position - center) / travel);
++    const double deadzone = 0.04;
++    const double magnitude = fabs(raw);
++    return magnitude <= deadzone ? 0 : copysign((magnitude - deadzone) / (1.0 - deadzone), raw);
++}
++
++static inline double manx_choose_touch_lean(double touch, int held, double tilt, int tilt_available)
++{
++    if (held) return manx_clamp_axis(touch);
++    return tilt_available ? manx_clamp_axis(tilt) : 0;
++}
++
+ static inline uint8_t manx_bank_byte(double lean)
+ {
+     lean = manx_clamp_axis(lean);
+--- a/tests/headless/test_manx_input_policy.c
++++ b/tests/headless/test_manx_input_policy.c
+@@ -21,5 +21,23 @@
+     assert(manx_bank_byte(INFINITY) == 128);
+     for (int i = 0; i < 200; ++i)
+         assert(manx_bank_byte((i-100)/100.0) >= manx_bank_byte((i-99)/100.0));
++    assert(manx_touch_axis(64, 64, 43) == 0);
++    assert(manx_touch_axis(65, 64, 43) == 0);
++    assert(manx_touch_axis(107, 64, 43) == 1);
++    assert(manx_touch_axis(0, 64, 43) == -1);
++    assert(manx_touch_axis(128, 64, 43) == 1);
++    assert(fabs(manx_touch_axis(85.5, 64, 43) - 23.0/48.0) < 0.000001);
++    assert(manx_touch_axis(NAN, 64, 43) == 0);
++    assert(manx_touch_axis(100, 64, 0) == 0);
++    assert(manx_choose_touch_lean(0.0, 1, 0.8, 1) == 0);
++    assert(manx_choose_touch_lean(-0.4, 1, 0.8, 1) == -0.4);
++    assert(manx_choose_touch_lean(0.4, 0, -0.8, 1) == -0.8);
++    assert(manx_choose_touch_lean(0.4, 0, -0.8, 0) == 0);
++    int previous = 256;
++    for (int x = 0; x <= 128; ++x) {
++        int current = manx_bank_byte(manx_touch_axis(x, 64, 43));
++        assert(current <= previous);
++        previous = current;
++    }
+     return 0;
+ }
+diff --git a/ports/manx_ios/native/ManxPerfTrace.h b/ports/manx_ios/native/ManxPerfTrace.h
+new file mode 100644
+--- /dev/null
++++ b/ports/manx_ios/native/ManxPerfTrace.h
+@@ -0,0 +1,17 @@
++#pragma once
++#include <stdbool.h>
++#include <stdint.h>
++
++typedef struct ManxPerfField {
++    uint64_t start, parsed, sound, raster, composed, published;
++    uint32_t width, height, polygons;
++    bool new_list, native;
++} ManxPerfField;
++
++/* Zero when off; one atomic load, no lock or clock on the off path. */
++unsigned manx_perf_active_generation(void);
++void manx_perf_set_enabled(bool enabled);
++void manx_perf_break_interval(void);
++uint64_t manx_perf_clock(void);
++void manx_perf_submit(unsigned generation, const ManxPerfField *field);
++bool manx_perf_export(const char *path);
+diff --git a/ports/manx_ios/native/ManxPerfTrace.c b/ports/manx_ios/native/ManxPerfTrace.c
+new file mode 100644
+--- /dev/null
++++ b/ports/manx_ios/native/ManxPerfTrace.c
+@@ -0,0 +1,110 @@
++#include "ManxPerfTrace.h"
++#include <inttypes.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <time.h>
++
++enum { TraceCapacity = 1024 };
++typedef struct {
++    ManxPerfField field;
++    uint64_t interval;
++    unsigned segment;
++} PerfRecord;
++
++static pthread_mutex_t trace_lock = PTHREAD_MUTEX_INITIALIZER;
++/* The low bit is enabled. Other bits reject an in-flight sample after pause,
++ * export, or a new capture. All writes occur with trace_lock held. */
++static atomic_uint trace_generation;
++static PerfRecord records[TraceCapacity];
++static size_t trace_head, trace_count;
++static uint64_t previous;
++static unsigned segment;
++
++unsigned manx_perf_active_generation(void)
++{
++    const unsigned generation = atomic_load_explicit(&trace_generation, memory_order_relaxed);
++    return generation & 1u ? generation : 0u;
++}
++
++void manx_perf_set_enabled(bool enabled)
++{
++    pthread_mutex_lock(&trace_lock);
++    const unsigned old = atomic_load_explicit(&trace_generation, memory_order_relaxed);
++    if ((bool)(old & 1u) != enabled) {
++        if (enabled) {
++            trace_head = trace_count = 0;
++            previous = 0;
++            segment = 1;
++        }
++        atomic_store_explicit(&trace_generation, old + 1u, memory_order_relaxed);
++    }
++    pthread_mutex_unlock(&trace_lock);
++}
++
++void manx_perf_break_interval(void)
++{
++    if (!manx_perf_active_generation()) return;
++    pthread_mutex_lock(&trace_lock);
++    const unsigned old = atomic_load_explicit(&trace_generation, memory_order_relaxed);
++    if (old & 1u) {
++        ++segment;
++        previous = 0;
++        atomic_store_explicit(&trace_generation, old + 2u, memory_order_relaxed);
++    }
++    pthread_mutex_unlock(&trace_lock);
++}
++
++uint64_t manx_perf_clock(void)
++{
++    struct timespec now;
++    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 0;
++    return (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
++}
++
++void manx_perf_submit(unsigned generation, const ManxPerfField *field)
++{
++    if (!generation || !field || !field->start || !field->width || !field->height ||
++        field->parsed < field->start || field->sound < field->parsed ||
++        field->raster < field->sound || field->composed < field->raster ||
++        field->published < field->composed) return;
++    pthread_mutex_lock(&trace_lock);
++    if (generation == atomic_load_explicit(&trace_generation, memory_order_relaxed)) {
++        const uint64_t interval = field->start >= previous && previous ? field->start - previous : 0;
++        records[trace_head] = (PerfRecord){*field, interval, segment};
++        trace_head = (trace_head + 1) % TraceCapacity;
++        if (trace_count < TraceCapacity) ++trace_count;
++        previous = field->start;
++    }
++    pthread_mutex_unlock(&trace_lock);
++}
++
++bool manx_perf_export(const char *path)
++{
++    if (!path || !*path) return false;
++    pthread_mutex_lock(&trace_lock);
++    const size_t count = trace_count;
++    PerfRecord *copy = count ? malloc(count * sizeof *copy) : NULL;
++    if (copy) for (size_t i = 0; i < count; ++i)
++        copy[i] = records[(trace_head + TraceCapacity - count + i) % TraceCapacity];
++    pthread_mutex_unlock(&trace_lock);
++    if (!copy) return false;
++    FILE *out = fopen(path, "wx");
++    if (!out) { free(copy); return false; }
++    bool ok = fprintf(out, "segment,interval_us,parse_us,sound_us,raster_us,compose_us,publish_us,busy_us,width,height,polygons,new_list,native\n") >= 0;
++    for (size_t i = 0; i < count && ok; ++i) {
++        const PerfRecord *r = &copy[i];
++        const ManxPerfField *f = &r->field;
++        ok = fprintf(out, "%u,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%u,%u\n",
++                     r->segment, r->interval / 1000, (f->parsed - f->start) / 1000,
++                     (f->sound - f->parsed) / 1000, (f->raster - f->sound) / 1000,
++                     (f->composed - f->raster) / 1000, (f->published - f->composed) / 1000,
++                     (f->published - f->start) / 1000, f->width, f->height, f->polygons,
++                     (unsigned)f->new_list, (unsigned)f->native) >= 0;
++    }
++    if (fclose(out) != 0) ok = false;
++    if (!ok) remove(path);
++    free(copy);
++    return ok;
++}
+--- a/ports/manx_ios/native/NativePlatform.c
++++ b/ports/manx_ios/native/NativePlatform.c
+@@ -1,5 +1,8 @@
+ #define _POSIX_C_SOURCE 200809L
+ #include "NativePlatform.h"
++#ifdef __APPLE__
++#include "ManxPerfTrace.h"
++#endif
+ #include "ManxRaceWide.h"
+ #include "SDL.h"
+ #include "model2recomp/io.h"
+@@ -72,6 +75,9 @@
+ {
+     pthread_mutex_lock(&lock);
+     if (active != value) {
++#ifdef __APPLE__
++        manx_perf_break_interval();
++#endif
+         if (value && pausedAt) {
+             pausedTotal += millis() - pausedAt;
+             pausedAt = 0;
+--- a/ports/manx_ios/native/build_iphoneos.sh
++++ b/ports/manx_ios/native/build_iphoneos.sh
+@@ -49,6 +49,7 @@
+ }
+ compile_c PcmQueue "$here/../audio/PcmQueue.c" "$object_dir/PcmQueue.o"
+ compile_c NativePlatform "$here/NativePlatform.c" "$object_dir/NativePlatform.o"
++compile_c ManxPerfTrace "$here/ManxPerfTrace.c" "$object_dir/ManxPerfTrace.o"
+ for unit in model2recomp i960 bus func_table video geometry copro sound io timer eeprom; do
+     compile_c "$unit" "$root/src/$unit.c" "$object_dir/$unit.o"
+ done
+--- a/src/model2recomp.c
++++ b/src/model2recomp.c
+@@ -21,12 +21,43 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#if defined(MANX_NATIVE_HOST) && defined(__APPLE__)
++#include "ManxPerfTrace.h"
++#else
++struct ManxPerfField;
++#endif
+ 
+ #define FB_WIDTH  496
+ #define FB_HEIGHT 384
+ 
+ static model2_variant_t s_variant;
+ static long s_fields_done = 0;
++#ifdef MANX_LOCAL_SCSP
++static bool s_manx_sound_scheduling;
++static void model2recomp_dispatch_irq_range(int highest, int lowest);
++
++struct ManxSoundWindow { unsigned produced; unsigned frames; int16_t *out; };
++static void manx_sound_advance(uint32_t elapsed, void *context)
++{
++    struct ManxSoundWindow *window = context;
++    enum { FIELD_CYCLES = MODEL2_FIELD_US * MANX_TIMER_HZ_MHZ };
++    const unsigned target = (unsigned)((uint64_t)window->frames * elapsed / FIELD_CYCLES);
++    if (target > window->produced) {
++        sound_generate_samples(window->out + 2 * window->produced, (int)(target - window->produced));
++        window->produced = target;
++    }
++}
++
++static bool manx_sound_service_irq(uint32_t due, void *context)
++{
++    (void)context;
++    const uint32_t pending = irq_request_read() & irq_enable_read() & 0x3FCu;
++    if (!(pending & due) || (pending & ~MANX_SOUND_TIMER_IRQS)) return false;
++    model2recomp_dispatch_irq_range(2, 2);
++    /* Do not repeatedly call a broken or unexpectedly reentrant handler. */
++    return (irq_request_read() & irq_enable_read() & MANX_SOUND_TIMER_IRQS) == 0;
++}
++#endif
+ static bool s_initialized = false;
+ 
+ /* Audio buffer for one frame (~735 stereo samples at 44100/60) */
+@@ -71,6 +102,11 @@
+     sound_init();
+     io_init();
+     timer_init();
++#ifdef MANX_LOCAL_SCSP
++    s_manx_sound_scheduling = variant == MODEL2A_CRX && window_title &&
++                              strcmp(window_title, "Rev D Twin") == 0;
++    timer_set_manx_sound_scheduling(s_manx_sound_scheduling);
++#endif
+     eeprom_init();
+ 
+     /* Initialize platform (SDL2) */
+@@ -246,21 +282,44 @@
+     return true;
+ }
+ 
+-static void render_field(bool synchronize)
++static void render_field(bool synchronize, struct ManxPerfField *perf)
+ {
+     if (!s_initialized) return;
+ 
+-    /* Advance timers */
+-    timer_tick(MODEL2_FIELD_US);
++    /* Advance the baseline timers once. In Manx the audio window services
++     * its timers before the unchanged other-timer field-boundary event. */
++#ifdef MANX_LOCAL_SCSP
++    if (!s_manx_sound_scheduling)
++#endif
++        timer_tick(MODEL2_FIELD_US);
+ 
+     /* Run sound CPU and generate audio */
+     sound_run_frame();
+     unsigned audio_frames = model2_field_pcm(&s_field_clock);
+-    sound_generate_samples(s_audio_buffer, audio_frames);
++#ifdef MANX_LOCAL_SCSP
++    if (s_manx_sound_scheduling) {
++        struct ManxSoundWindow window = {0, audio_frames, s_audio_buffer};
++        timer_run_manx_sound_cycles(MODEL2_FIELD_US * MANX_TIMER_HZ_MHZ,
++                                    manx_sound_advance, manx_sound_service_irq, &window);
++        timer_tick(MODEL2_FIELD_US);
++    } else
++#endif
++        sound_generate_samples(s_audio_buffer, audio_frames);
+ 
+     /* Render video: 3D first into its own bitmap, then composite */
++#if defined(MANX_NATIVE_HOST) && defined(__APPLE__)
++    if (perf) perf->sound = manx_perf_clock();
++#else
++    (void)perf;
++#endif
+     geo_render_polygons();
++#if defined(MANX_NATIVE_HOST) && defined(__APPLE__)
++    if (perf) perf->raster = manx_perf_clock();
++#endif
+     video_render_frame();
++#if defined(MANX_NATIVE_HOST) && defined(__APPLE__)
++    if (perf) perf->composed = manx_perf_clock();
++#endif
+ 
+     /* Present to screen */
+     const uint8_t *fb = video_get_framebuffer();
+@@ -268,6 +327,9 @@
+         platform_present_frame(fb, video_get_frame_width(), video_get_frame_height());
+     }
+ 
++#if defined(MANX_NATIVE_HOST) && defined(__APPLE__)
++    if (perf) perf->published = manx_perf_clock();
++#endif
+     /* Queue audio */
+     if (s_pcm_sink)
+         s_pcm_sink(s_pcm_context, s_audio_buffer, audio_frames);
+@@ -281,7 +343,7 @@
+ 
+ void model2recomp_end_frame(void)
+ {
+-    render_field(true);
++    render_field(true, NULL);
+ }
+ 
+ void model2recomp_trigger_vblank(void)
+@@ -307,11 +369,11 @@
+  * would starve every source but VBlank, which is asserted on line 0 in every
+  * single field.
+  *
+- * ponytail: no nesting and no pre-emption - each line is serviced at most once
+- * per field, in priority order. A source that needs to interrupt a handler
+- * already running would need the interrupt table's pending-priority words.
++ * No nesting or pre-emption. Each line is serviced at most once per pass,
++ * in priority order; verified Manx sound timer deadlines alone can request
++ * their own line-2-only pass between regular field dispatches.
+  */
+-void model2recomp_dispatch_irq(void)
++static void model2recomp_dispatch_irq_range(int highest, int lowest)
+ {
+     /* Which controller bits drive which external line, per
+      * model2_state::irq_update. */
+@@ -321,7 +383,7 @@
+     if (!int_tab) int_tab = bus_read32(bus_i960_prcb() + 0x14);
+     if (!int_tab) return;
+ 
+-    for (int line = 3; line >= 0; line--) {
++    for (int line = highest; line >= lowest; line--) {
+         if (!(irq_request_read() & irq_enable_read() & line_mask[line]))
+             continue;
+ 
+@@ -370,6 +432,11 @@
+     }
+ }
+ 
++void model2recomp_dispatch_irq(void)
++{
++    model2recomp_dispatch_irq_range(3, 0);
++}
++
+ void model2recomp_save_ppm(const char *path)
+ {
+     const uint8_t *fb = video_get_framebuffer();
+@@ -410,6 +477,11 @@
+     uint32_t now = SDL_GetTicks() * UINT32_C(1000);
+     if (!s_in_field && (platform_fast_mode() || model2_field_due(&s_field_clock, now))) {
+         s_in_field = true;
++#if defined(MANX_NATIVE_HOST) && defined(__APPLE__)
++        const unsigned perf_generation = manx_perf_active_generation();
++        ManxPerfField perf;
++        if (perf_generation) perf = (ManxPerfField){.start = manx_perf_clock()};
++#endif
+ 
+         /* The geometry engine walks the stream the game submitted last field,
+          * then the frame is drawn from the resulting polygon list, then the
+@@ -441,12 +513,27 @@
+                               : ((videoctl_read() & 1) == 0
+                                  || (s_fields_done & 1) == 0);
+             if (gate) (void)0; else (void)geo_take_list_ready();
++#if defined(MANX_NATIVE_HOST) && defined(__APPLE__)
++            if (perf_generation) perf.new_list = parse;
++#endif
+             if (parse) {
+                 copro_sync_shared_geometry();
+                 geo_parse();
+             }
+         }
+-        render_field(false);
++#if defined(MANX_NATIVE_HOST) && defined(__APPLE__)
++        if (perf_generation) perf.parsed = manx_perf_clock();
++        render_field(false, perf_generation ? &perf : NULL);
++        if (perf_generation) {
++            perf.width = video_get_frame_width();
++            perf.height = video_get_frame_height();
++            perf.polygons = geo_polygon_count();
++            perf.native = geo_frame_is_native();
++            manx_perf_submit(perf_generation, &perf);
++        }
++#else
++        render_field(false, NULL);
++#endif
+         /* MODEL2_POLYCOUNT=N reports how many polygons the geometry engine
+          * produced, every N fields. Zero means the game is not submitting a
+          * display list, which is a different problem from one that does not
+--- a/src/timer.c
++++ b/src/timer.c
+@@ -18,6 +18,12 @@
+ static uint32_t s_irq_request = 0;
+ static uint32_t s_irq_enable = 0;
+ 
++#ifdef MANX_LOCAL_SCSP
++static bool s_manx_sound_timers;
++void timer_set_manx_sound_scheduling(bool enabled) { s_manx_sound_timers = enabled; }
++static bool manx_sound_timer(unsigned n) { return n == 0 || n == 2; }
++#endif
++
+ void timer_init(void)
+ {
+     /* An idle timer reads 0xFFFFF, not 0 (MAME machine_reset; m2-hle2
+@@ -30,6 +36,9 @@
+     memset(s_timer_running, 0, sizeof(s_timer_running));
+     s_irq_request = 0;
+     s_irq_enable = 0;
++#ifdef MANX_LOCAL_SCSP
++    s_manx_sound_timers = false;
++#endif
+ 
+     printf("[timer] Initialized (4 timers @ 25 MHz)\n");
+ }
+@@ -50,6 +59,16 @@
+         s_timer_vals[offset] = data;
+         s_timer_orig[offset] = data;
+         s_timer_running[offset] = 1;
++#ifdef MANX_LOCAL_SCSP
++        /* Zero is due at the register write, not at the next video tick.
++         * Manx masks the relevant timer before this zero reset. */
++        if (s_manx_sound_timers && manx_sound_timer(offset) && data == 0) {
++            s_timer_running[offset] = 0;
++            s_timer_vals[offset] = 0xFFFFF;
++            const uint32_t bit = 1u << (offset + 2);
++            if (s_irq_enable & bit) irq_raise(bit);
++        }
++#endif
+     }
+ }
+ 
+@@ -100,26 +119,56 @@
+     irq_update();
+ }
+ 
+-void timer_tick(uint32_t elapsed_us)
++/* Account exactly this number of board cycles on each selected timer. */
++static uint32_t timer_tick_selected(uint32_t ticks, uint32_t selected)
+ {
+-    /* Convert microseconds to 25 MHz ticks */
+-    uint32_t ticks = elapsed_us * 25;
+-
+-    for (int i = 0; i < 4; i++) {
+-        if (!s_timer_running[i]) continue;
+-
++    uint32_t asserted = 0;
++    for (unsigned i = 0; i < 4; ++i) {
++        uint32_t line = 1u << (i + 2);
++        if (!(selected & line) || !s_timer_running[i]) continue;
+         if (s_timer_vals[i] <= ticks) {
+-            /* Timer expired */
+-            s_timer_vals[i] = 0xFFFFF; /* Reset to default */
++            s_timer_vals[i] = 0xFFFFF;
+             s_timer_running[i] = 0;
+-
+-            /* Fire IRQ: timer i maps to bit (i + 2) */
+-            uint32_t line = 1 << (i + 2);
+-            if (s_irq_enable & line) {
+-                irq_raise(line);
+-            }
++            if (s_irq_enable & line) asserted |= line;
+         } else {
+             s_timer_vals[i] -= ticks;
+         }
+     }
++    if (asserted) irq_raise(asserted);
++    return asserted;
+ }
++
++void timer_tick(uint32_t elapsed_us)
++{
++    uint32_t selected = 0x003Cu;
++#ifdef MANX_LOCAL_SCSP
++    if (s_manx_sound_timers) selected &= ~MANX_SOUND_TIMER_IRQS;
++#endif
++    timer_tick_selected(elapsed_us * 25, selected);
++}
++
++#ifdef MANX_LOCAL_SCSP
++void timer_run_manx_sound_cycles(uint32_t cycles,
++    void (*advance_audio)(uint32_t elapsed_cycles, void *context),
++    bool (*service_irq)(uint32_t newly_asserted, void *context), void *context)
++{
++    uint32_t elapsed = 0;
++    unsigned serviced = 0;
++    while (elapsed < cycles) {
++        uint32_t step = cycles - elapsed;
++        for (unsigned i = 0; i <= 2; i += 2)
++            if (s_timer_running[i] && s_timer_vals[i] < step) step = s_timer_vals[i];
++        /* If both timers have the same real deadline, deliver their shared
++         * interrupt once, with both bits set. */
++        uint32_t due = timer_tick_selected(step, MANX_SOUND_TIMER_IRQS);
++        elapsed += step;
++        advance_audio(elapsed, context);
++        if (!due) continue;
++        if (++serviced >= MANX_AUDIO_TIMER_SERVICE_LIMIT || !service_irq(due, context)) {
++            timer_tick_selected(cycles - elapsed, MANX_SOUND_TIMER_IRQS);
++            if (elapsed != cycles) advance_audio(cycles, context);
++            break;
++        }
++    }
++}
++#endif
+--- a/include/model2recomp/timer.h
++++ b/include/model2recomp/timer.h
+@@ -18,6 +18,7 @@
+ #ifndef MODEL2RECOMP_TIMER_H
+ #define MODEL2RECOMP_TIMER_H
+ 
++#include <stdbool.h>
+ #include <stdint.h>
+ 
+ #ifdef __cplusplus
+@@ -50,6 +51,20 @@
+ /* Advance timers by elapsed microseconds */
+ void timer_tick(uint32_t elapsed_us);
+ 
++#ifdef MANX_LOCAL_SCSP
++#define MANX_SOUND_TIMER_IRQS 0x0014u
++enum { MANX_TIMER_HZ_MHZ = 25, MANX_AUDIO_TIMER_SERVICE_LIMIT = 16 };
++/* Enables only the verified Manx Rev D Twin sound timer 0/2 path. */
++void timer_set_manx_sound_scheduling(bool enabled);
++/* Advance 0/2 in cycle order, advancing audio before each event. The
++ * callback returns false if shared IRQ line 2 has a nonaudio event or the
++ * guest cannot acknowledge its audio event. Finish cycles without further
++ * dispatch on a blocked/stuck handler so the field is still bounded. */
++void timer_run_manx_sound_cycles(uint32_t cycles,
++    void (*advance_audio)(uint32_t elapsed_cycles, void *context),
++    bool (*service_irq)(uint32_t newly_asserted, void *context), void *context);
++#endif
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/tests/headless/test_manx_timer_02.c b/tests/headless/test_manx_timer_02.c
+new file mode 100644
+--- /dev/null
++++ b/tests/headless/test_manx_timer_02.c
+@@ -0,0 +1,68 @@
++#include "model2recomp/timer.h"
++#include <assert.h>
++#include <limits.h>
++#include <stddef.h>
++struct Record { uint32_t at, deadlines[32], masks[32]; unsigned events; bool repeat, no_callback_progress; uint32_t period; };
++static void advance(uint32_t t, void *ctx)
++{
++    struct Record *r = ctx;
++    assert(t >= r->at);
++    r->at = t;
++}
++static bool service(uint32_t due, void *ctx)
++{
++    struct Record *r = ctx;
++    assert(r->events < 32);
++    r->deadlines[r->events] = r->at;
++    r->masks[r->events++] = due;
++    if (r->no_callback_progress) return false;
++    irq_ack_write(~due);
++    if (r->repeat && (due & 4)) timer_write(0, r->period);
++    return true;
++}
++int main(void)
++{
++    struct Record r = {.repeat=true,.period=50000};
++    timer_init();
++    timer_set_manx_sound_scheduling(true);
++    irq_enable_write(0x3c);
++    timer_write(0,50000);
++    timer_write(2,360000);
++    timer_write(1,170000);
++    timer_write(3,200000);
++    timer_run_manx_sound_cycles(434600, advance, service, &r);
++    assert(r.at == 434600 && r.events == 9);
++    assert(r.deadlines[0] == 50000 && r.deadlines[6] == 350000 && r.deadlines[7] == 360000 && r.deadlines[8] == 400000);
++    assert(r.masks[7] == 16 && (r.masks[8] == 4));
++    assert(timer_read(0) == 15400 && timer_read(2) == 0xfffff);
++    assert(timer_read(1) == 170000 && timer_read(3) == 200000);
++    assert(!(irq_request_read() & 0x28));
++    timer_tick(17384);
++    assert((irq_request_read() & 0x28) == 0x28);
++    assert(timer_read(0) == 15400 && timer_read(2) == 0xfffff);
++    irq_ack_write(0);
++    r = (struct Record){0};
++    timer_write(0,14500);
++    timer_write(2,14500);
++    timer_run_manx_sound_cycles(19000, advance, service, &r);
++    assert(r.events == 1 && r.masks[0] == (4|16) && r.deadlines[0] == 14500 && r.at == 19000);
++    r = (struct Record){.repeat=true,.period=1};
++    timer_write(0,1);
++    timer_run_manx_sound_cycles(434600, advance, service, &r);
++    assert(r.events < MANX_AUDIO_TIMER_SERVICE_LIMIT && (irq_request_read() & 4) && r.at == 434600);
++    r = (struct Record){.no_callback_progress=true};
++    irq_ack_write(0);
++    timer_write(0,4); timer_write(2,8);
++    timer_run_manx_sound_cycles(434600, advance, service, &r);
++    assert(r.events == 1 && (irq_request_read() & (4|16)) == (4|16) && r.at == 434600);
++    irq_ack_write(0);
++    irq_enable_write(0x10);
++    timer_write(0,0);
++    assert(timer_read(0)==0xfffff && !(irq_request_read() & 4));
++    timer_init();
++    irq_enable_write(4|16);
++    timer_write(0,50000); timer_write(2,360000);
++    timer_tick(17384);
++    assert((irq_request_read() & (4|16)) == (4|16));
++    return 0;
++}
