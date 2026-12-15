@@ -2,6 +2,10 @@ name: Manx TT private iPhoneOS build
 on:
   workflow_dispatch:
     inputs:
+      overlay_asset_id:
+        description: Asset ID of the independently approved private v0.12 source patch
+        required: true
+        type: string
       input_asset_id:
         description: Asset ID of the approved private input ZIP
         required: true
@@ -69,7 +73,6 @@ jobs:
           git -C source apply ../config/native-decoded-textures-v11.patch
           (cd source && cc -std=c17 -Wall -Wextra -Werror -DMANX_LOCAL_SCSP -I include tests/headless/test_manx_timer_02.c src/timer.c -o "$work/test-manx-sound-timers")
           "$work/test-manx-sound-timers"
-          python3 -c 'from pathlib import Path; p=Path("source/ports/manx_ios/native/build_iphoneos.sh"); s=p.read_text(); old=chr(34)+"2"+chr(34)+", CFBundleShortVersionString="+chr(34)+"0.2"+chr(34); new=old.replace(chr(34)+"2"+chr(34),chr(34)+"11"+chr(34)).replace("0.2","0.11"); assert s.count(old)==1; p.write_text(s.replace(old,new))'
           (cd source && cc -std=c17 -Wall -Wextra -Werror tests/headless/test_manx_input_policy.c -lm -o "$work/test-manx-input-policy")
           "$work/test-manx-input-policy"
           (cd source && python3 tests/headless/test_manx_twin_audio.py)
@@ -85,6 +88,42 @@ jobs:
           test -n "$GH_TOKEN"
           test "$(gh api "repos/$repo" --jq .visibility 2>private.log)" = private
           test "$(gh api "repos/$repo" --jq .permissions.push 2>private.log)" = true
+      - name: Apply pinned private v0.12 source overlay
+        env:
+          GH_TOKEN: ${{ secrets.MANX_INPUT_READ_TOKEN }}
+          OVERLAY_ID: ${{ inputs.overlay_asset_id }}
+          GAME_ID: ${{ inputs.input_asset_id }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/manx-private"
+          repo=ajellia81-cmd/manx-tt-ios-private
+          fail() { printf '::error::Manx private overlay: %s\n' "$1"; exit 1; }
+          [[ "$OVERLAY_ID" =~ ^[0-9]+$ && "$OVERLAY_ID" != "$GAME_ID" ]] || fail invalid-overlay-id
+          test -n "$GH_TOKEN" || fail read-credential-unavailable
+          visibility=$(gh api "repos/$repo" --jq .visibility 2>overlay-private.log) || fail repository-access
+          test "$visibility" = private || fail unexpected-repository-visibility
+          size=$(gh api "repos/$repo/releases/assets/$OVERLAY_ID" --jq .size 2>overlay-private.log) || fail asset-metadata-access
+          test "$size" = 79739 || fail unexpected-source-size
+          gh api -H 'Accept: application/octet-stream' "repos/$repo/releases/assets/$OVERLAY_ID" >v012-source.patch 2>overlay-private.log || fail source-download
+          test "$(wc -c <v012-source.patch | tr -d '[:space:]')" = "$size" || fail downloaded-size-mismatch
+          test "$(shasum -a 256 v012-source.patch | cut -d' ' -f1)" = fbfd5b80669c8f9be3ae555859c4674ee83f7fd02070ebfb60f1082bcd80b975 || fail downloaded-digest-mismatch
+          test "$(shasum -a 256 source/src/geometry.c | cut -d' ' -f1)" = c1686324838fa65b7168301292bee1be78d60439051268ce2229d95c2db9edbc || fail wrong-v011-source
+          git -C source apply --check ../v012-source.patch >overlay-private.log 2>&1 || fail baseline-mismatch
+          git -C source apply ../v012-source.patch >overlay-private.log 2>&1 || fail overlay-apply
+          test "$(shasum -a 256 source/src/manx_tile.metal | cut -d' ' -f1)" = 76cab68a9b52c5b8005f9a2e64420a2721e2ad3d5c6c1f86fc8d340c5bb16532 || fail wrong-metal-source
+          rm -f v012-source.patch overlay-private.log
+          # Version the packaged app, not the public workflow checkout.
+          python3 - <<'VERSION'
+          from pathlib import Path
+          p=Path('source/ports/manx_ios/native/build_iphoneos.sh')
+          s=p.read_text()
+          old='CFBundleVersion="2", CFBundleShortVersionString="0.2"'
+          new='CFBundleVersion="12", CFBundleShortVersionString="0.12"'
+          if s.count(old)!=1 or new in s:
+              raise SystemExit('Manx bundle metadata baseline mismatch')
+          p.write_text(s.replace(old,new))
+          VERSION
       - name: Read approved private input
         env:
           GH_TOKEN: ${{ secrets.MANX_INPUT_READ_TOKEN }}
@@ -141,6 +180,7 @@ jobs:
                 */examples/corpus/main.c) phase=Corpus-C ;;
                 */NativeMain.m) phase=UIKit-Objective-C ;;
                 */ManxAudioOutput.m) phase=Audio-Objective-C ;;
+                */ManxMetalTiles.m) phase=Metal-Host-Objective-C ;;
               esac
             done
           fi
@@ -154,7 +194,7 @@ jobs:
             phase=Setup
             if test -s "$diag/phase"; then phase=$(<"$diag/phase"); fi
             case "$phase" in
-              Setup|SDK-discovery|Corpus-C|UIKit-Objective-C|Audio-Objective-C|C-and-final-link) ;;
+              Setup|SDK-discovery|Corpus-C|UIKit-Objective-C|Audio-Objective-C|Metal-Host-Objective-C|C-and-final-link) ;;
               *) phase=Unknown ;;
             esac
             cstage=$(LC_ALL=C grep -E '^MANX_PUBLIC_STAGE_(PcmQueue|NativePlatform|model2recomp|i960|bus|func_table|video|geometry|copro|sound|io|timer|eeprom|Generated|FinalLink)$' "$diag/clang.log" | tail -n 1 || true)
@@ -173,51 +213,6 @@ jobs:
             elif LC_ALL=C grep -Eiq 'error:' "$log"; then kind=compiler-error;
             fi
             printf 'Clang-link substage=%s category=%s exit=%d\n' "$phase" "$kind" "$rc"
-            LC_ALL=C grep -E '(/|^)(NativePlatform\.c|PcmQueue\.c|model2recomp\.c|i960\.c|bus\.c|func_table\.c|video\.c|geometry\.c|copro\.c|sound\.c|io\.c|timer\.c|eeprom\.c):[0-9]{1,6}:[0-9]{1,5}: (fatal )?error:' "$log" \
-              | sed -nE 's@^.*(/|^)(NativePlatform\.c|PcmQueue\.c|model2recomp\.c|i960\.c|bus\.c|func_table\.c|video\.c|geometry\.c|copro\.c|sound\.c|io\.c|timer\.c|eeprom\.c):([0-9]{1,6}):[0-9]{1,5}: (fatal )?error:.*$@Clang-link public-error-location=\2:\3@p' \
-              | head -n 4 || true
-            if test "$kind" = undefined-symbol; then
-              python3 - "$log" <<'FILTER'
-          from pathlib import Path
-          import re
-          import sys
-
-          def public_link_names():
-              paths = (Path("source/src"), Path("source/include"), Path("source/ports/manx_ios"),
-                       Path("source/examples/corpus"), Path("sound/Src/Sound"),
-                       Path("sound/Src/CPU/68K/Musashi"))
-              tokens = set()
-              for root in paths:
-                  for f in root.rglob("*"):
-                      if f.is_file() and not f.is_symlink() and f.suffix in {".c", ".h", ".m", ".cpp", ".hpp"}:
-                          tokens.update(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", f.read_text(errors="replace")))
-              base = {"_main", "___gxx_personality_v0", "___objc_personality_v0", "___stack_chk_fail",
-                      "___stack_chk_guard", "___isPlatformVersionAtLeast", "___cxa_pure_virtual",
-                      "___cxa_atexit", "___cxa_guard_acquire", "___cxa_guard_release", "_objc_msgSend",
-                      "_objc_retain", "_objc_release", "_objc_storeStrong", "_objc_autoreleaseReturnValue"}
-              for prefix in ("_OBJC_CLASS_$_", "_OBJC_METACLASS_$_", "_OBJC_PROTOCOL_$_"):
-                  base.update(prefix + t for t in tokens)
-              return base | {"_" + t for t in tokens}
-
-          names = public_link_names()
-          found = set()
-          in_undefined_block = False
-          for line in Path(sys.argv[1]).read_text(errors="replace").splitlines():
-              if re.match(r"^\s*(?:ld:\s*)?Undefined symbols?(?: for architecture [A-Za-z0-9_]+)?:\s*$", line, re.I):
-                  in_undefined_block = True
-                  continue
-              if not in_undefined_block:
-                  continue
-              if line.lstrip().startswith(("ld:", "clang:")):
-                  break
-              symbol = re.fullmatch(r'\s*"([A-Za-z_$][A-Za-z0-9_$]{0,127})", referenced from:\s*', line)
-              if symbol:
-                  found.add(symbol[1])
-          for name in sorted(found & names)[:24]:
-              print(f"Clang-link public-undefined-symbol={name}")
-          print(f"Clang-link undisclosed-symbol-count={len(found - names)}")
-          FILTER
-            fi
           else
             printf 'Clang-link exit=0\n'
           fi
@@ -278,6 +273,20 @@ jobs:
           set -eu
           cd "$RUNNER_TEMP/manx-private"
           bash config/ci_step.sh Package-check bash config/ci_native.sh package
+          python3 - <<'BUNDLE'
+          import plistlib
+          import zipfile
+          import runpy
+          app='Payload/ManxTT.app/'
+          with zipfile.ZipFile('output/ManxTT-RevD-Twin-unsigned.ipa') as ipa:
+              runpy.run_path('source/ports/manx_ios/native/verify_iphoneos.py')['verify'](ipa.read(app+'ManxTT'))
+              metadata=plistlib.loads(ipa.read(app+'Info.plist'))
+              if (metadata.get('CFBundleVersion'),metadata.get('CFBundleShortVersionString'))!=('12','0.12'):
+                  raise SystemExit('Unexpected Manx packaged bundle version')
+              if any(ipa.getinfo(app+n).file_size<=0 for n in ('default.metallib','ManxTiles.metallib')):
+                  raise SystemExit('Missing packaged Metal library')
+          print('Manx IPA metadata verified: 0.12 (12); GPU-only iPhoneOS executable and both Metal libraries verified.')
+          BUNDLE
       - name: Deliver and verify the private IPA
         env:
           GH_TOKEN: ${{ secrets.MANX_IPA_WRITE_TOKEN }}
