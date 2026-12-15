@@ -37,10 +37,16 @@ index 035d5ea..78f6148 100644
      AudioQueueEnqueueBuffer(audio, buffer, 0, NULL);
  }
 diff --git a/ports/manx_ios/native/NativeMain.m b/ports/manx_ios/native/NativeMain.m
-index eb1b910..13f6e5d 100644
+index eb1b910..b2e4be1 100644
 --- a/ports/manx_ios/native/NativeMain.m
 +++ b/ports/manx_ios/native/NativeMain.m
-@@ -6,6 +6,7 @@
+@@ -1,11 +1,13 @@
+ #import <UIKit/UIKit.h>
+ #import <MetalKit/MetalKit.h>
++#import <QuartzCore/QuartzCore.h>
+ #import <GameController/GameController.h>
+ #import <CoreMotion/CoreMotion.h>
+ #import <math.h>
  #import "NativePlatform.h"
  #import "ManxAudioOutput.h"
  #import "ManxInputPolicy.h"
@@ -48,7 +54,7 @@ index eb1b910..13f6e5d 100644
  
  typedef NS_ENUM(NSInteger, ManxPadBinding) {
      ManxBindA, ManxBindB, ManxBindX, ManxBindY, ManxBindL1, ManxBindR1,
-@@ -34,6 +35,13 @@ static float manxPadBindingValue(GCExtendedGamepad *pad, ManxPadBinding binding)
+@@ -34,6 +36,13 @@ static float manxPadBindingValue(GCExtendedGamepad *pad, ManxPadBinding binding)
  }
  
  @interface ManxController : UIViewController <MTKViewDelegate>
@@ -62,7 +68,7 @@ index eb1b910..13f6e5d 100644
  @end
  
  @implementation ManxController {
-@@ -41,6 +49,8 @@ static float manxPadBindingValue(GCExtendedGamepad *pad, ManxPadBinding binding)
+@@ -41,6 +50,8 @@ static float manxPadBindingValue(GCExtendedGamepad *pad, ManxPadBinding binding)
      id<MTLRenderPipelineState> _pipeline;
      id<MTLTexture> _frameTexture, _wideFrameTexture, _nativeTexture, _performanceTexture;
      id<MTLCommandBuffer> _frameInFlight;
@@ -71,7 +77,7 @@ index eb1b910..13f6e5d 100644
      ManxAudioOutput *_audio;
      NSMutableData *_bytes;
      UIStackView *_touch;
-@@ -59,6 +69,14 @@ static float manxPadBindingValue(GCExtendedGamepad *pad, ManxPadBinding binding)
+@@ -59,6 +70,14 @@ static float manxPadBindingValue(GCExtendedGamepad *pad, ManxPadBinding binding)
      double _fpsWindowStart;
      ManxFrame _shownFrame;
      unsigned _held;
@@ -86,7 +92,7 @@ index eb1b910..13f6e5d 100644
  }
  
  - (void)loadView {
-@@ -213,75 +231,243 @@ static float manxPadBindingValue(GCExtendedGamepad *pad, ManxPadBinding binding)
+@@ -213,75 +232,243 @@ static float manxPadBindingValue(GCExtendedGamepad *pad, ManxPadBinding binding)
      [_audio setGameplayPaused:YES];
      [self resetFPSReading];
      [self syncMotion];
@@ -390,7 +396,7 @@ index eb1b910..13f6e5d 100644
  - (void)openRenderQuality {
      UIAlertController *menu = [UIAlertController alertControllerWithTitle:@"3D 렌더링 해상도"
          message:@"레이스 속도가 느리면 성능 우선 1×를 사용하세요. 기기 해상도는 화면에 맞춰 직접 렌더링합니다."
-@@ -423,6 +609,7 @@ static float manxPadBindingValue(GCExtendedGamepad *pad, ManxPadBinding binding)
+@@ -423,6 +610,7 @@ static float manxPadBindingValue(GCExtendedGamepad *pad, ManxPadBinding binding)
  }
  - (void)pause {
      _foreground = NO;
@@ -398,7 +404,7 @@ index eb1b910..13f6e5d 100644
      _held = 0;
      manx_host_set_active(false);
      [self syncMotion];
-@@ -447,6 +634,8 @@ static float manxPadBindingValue(GCExtendedGamepad *pad, ManxPadBinding binding)
+@@ -447,6 +635,8 @@ static float manxPadBindingValue(GCExtendedGamepad *pad, ManxPadBinding binding)
      _observedPad.buttonHome.pressedChangedHandler = nil;
      _observedPad.buttonHome.preferredSystemGestureState = GCSystemGestureStateEnabled;
      _observedPad = pad;
@@ -407,7 +413,7 @@ index eb1b910..13f6e5d 100644
      _guideWasPressed = NO;
      _l3WasPressed = NO;
      /* iOS may still reserve Home; shoulders provide an in-game fallback. */
-@@ -509,8 +698,9 @@ static float manxPadBindingValue(GCExtendedGamepad *pad, ManxPadBinding binding)
+@@ -509,8 +699,9 @@ static float manxPadBindingValue(GCExtendedGamepad *pad, ManxPadBinding binding)
      [self updateInputs];
      ManxFrame frame = {0};
      if (!_pipeline || (_frameInFlight && _frameInFlight.status < MTLCommandBufferStatusCompleted) ||
@@ -418,7 +424,7 @@ index eb1b910..13f6e5d 100644
      const int frameWidth = frame.width, frameHeight = frame.height;
      CGSize size = view.drawableSize;
      id<MTLTexture> activeTexture = frameWidth == ManxWideWidth ? _wideFrameTexture : _frameTexture;
-@@ -552,8 +742,12 @@ static float manxPadBindingValue(GCExtendedGamepad *pad, ManxPadBinding binding)
+@@ -552,8 +743,12 @@ static float manxPadBindingValue(GCExtendedGamepad *pad, ManxPadBinding binding)
      id<CAMetalDrawable> drawable = view.currentDrawable;
      if (!pass || !drawable)
          return;
@@ -477,6 +483,19 @@ index b301fb4..db24d19 100644
  void manx_host_set_native_target(unsigned width, unsigned height);
  void manx_host_set_race_wide(bool enabled);
  /* 1 = performance (default), 2 = previous 2x quality; native overrides both. */
+diff --git a/ports/manx_ios/native/build_iphoneos.sh b/ports/manx_ios/native/build_iphoneos.sh
+index 5cd2eeb..b8a7d7a 100755
+--- a/ports/manx_ios/native/build_iphoneos.sh
++++ b/ports/manx_ios/native/build_iphoneos.sh
+@@ -59,7 +59,7 @@ done
+ printf 'MANX_PUBLIC_STAGE_FinalLink\n' >&2
+ iphone_clang "$output/NativeMain.o" "$output/ManxAudioOutput.o" "$output/corpus.o" \
+     "$object_dir"/*.o "$scsp" \
+-    -framework Foundation -framework UIKit -framework CoreGraphics -framework Metal -framework MetalKit \
++    -framework Foundation -framework UIKit -framework CoreGraphics -framework Metal -framework MetalKit -framework QuartzCore \
+     -framework CoreMotion -framework GameController -framework AudioToolbox \
+     -framework AVFoundation -lc++ -o "$app/ManxTT"
+ 
 diff --git a/src/sound.c b/src/sound.c
 index 4ed503e..e424c15 100644
 --- a/src/sound.c
