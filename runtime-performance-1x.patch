@@ -1,0 +1,163 @@
+diff --git a/include/model2recomp/video.h b/include/model2recomp/video.h
+index 56d2619..333ca10 100644
+--- a/include/model2recomp/video.h
++++ b/include/model2recomp/video.h
+@@ -89,6 +89,7 @@ unsigned video_get_frame_height(void);
+ enum { MODEL2_NATIVE_MAX_W = 3072, MODEL2_NATIVE_MAX_H = 1440 };
+ typedef bool (*model2_native_target_fn)(unsigned *width, unsigned *height);
+ void geo_set_native_target_provider(model2_native_target_fn provider);
++void geo_set_fixed_scale_provider(unsigned (*provider)(void));
+ bool geo_native_target_configured(void);
+ bool geo_frame_is_native(void);
+ unsigned geo_frame_width(void);
+diff --git a/ports/manx_ios/native/NativePlatform.c b/ports/manx_ios/native/NativePlatform.c
+index b7a324d..63c1c06 100644
+--- a/ports/manx_ios/native/NativePlatform.c
++++ b/ports/manx_ios/native/NativePlatform.c
+@@ -35,6 +35,13 @@ static bool get_native_target(unsigned *width, unsigned *height) {
+     return *width && *height;
+ }
+ static atomic_bool raceWide;
++static atomic_uint fixedScale = 1;
++void manx_host_set_fixed_scale(unsigned scale) {
++    atomic_store_explicit(&fixedScale, scale == 2 ? 2 : 1, memory_order_relaxed);
++}
++static unsigned get_fixed_scale(void) {
++    return atomic_load_explicit(&fixedScale, memory_order_relaxed);
++}
+ void manx_host_set_race_wide(bool enabled) {
+     atomic_store_explicit(&raceWide, enabled, memory_order_relaxed);
+ }
+@@ -190,6 +197,7 @@ int manx_host_run(const char *rom_path)
+     geo_enable_experimental_wide(true);
+     geo_set_wide_scene_detector(detect_race_wide);
+     geo_set_native_target_provider(get_native_target);
++    geo_set_fixed_scale_provider(get_fixed_scale);
+     int status = manx_corpus_main(4, arguments);
+     copro_set_shared_geometry_sync(false);
+     return status;
+diff --git a/ports/manx_ios/native/NativePlatform.h b/ports/manx_ios/native/NativePlatform.h
+index 5035331..b301fb4 100644
+--- a/ports/manx_ios/native/NativePlatform.h
++++ b/ports/manx_ios/native/NativePlatform.h
+@@ -12,5 +12,7 @@ typedef struct { int width, height; bool native; uint64_t sequence; } ManxFrame;
+ bool manx_host_copy_frame(uint8_t *frame, ManxFrame *info);
+ void manx_host_set_native_target(unsigned width, unsigned height);
+ void manx_host_set_race_wide(bool enabled);
++/* 1 = performance (default), 2 = previous 2x quality; native overrides both. */
++void manx_host_set_fixed_scale(unsigned scale);
+ void manx_host_request_stop(void);
+ int manx_host_run(const char *rom_path);
+diff --git a/src/geometry.c b/src/geometry.c
+index 553a78b..a89005c 100644
+--- a/src/geometry.c
++++ b/src/geometry.c
+@@ -43,6 +43,8 @@ static bool (*s_wide_detector)(void);
+ void geo_set_wide_scene_detector(bool (*detector)(void)) { s_wide_detector = detector; }
+ static int s_render_side_pad, s_destmap_pitch;
+ static model2_native_target_fn s_native_provider;
++static unsigned (*s_fixed_scale_provider)(void);
++void geo_set_fixed_scale_provider(unsigned (*provider)(void)) { s_fixed_scale_provider = provider; }
+ static bool s_native_memory, s_native_parsed, s_native_rendered;
+ static unsigned s_parse_width, s_parse_height, s_render_width, s_render_height;
+ static float s_render_scale, s_render_x_origin;
+@@ -65,8 +67,11 @@ static void select_render_extent(void)
+         s_parse_height = h;
+         s_parse_width = s_wide_parsed ? w : (FB_WIDTH * h + FB_HEIGHT / 2) / FB_HEIGHT;
+     } else {
+-        s_parse_height = FB_HEIGHT * s_raster_scale;
+-        s_parse_width = (FB_WIDTH + (s_wide_parsed ? 2 * MODEL2_WIDE_PAD : 0)) * s_raster_scale;
++        /* Allocation still uses the boot scale. A host may independently
++         * downshift the actual 3D sampling grid on the next display list. */
++        const unsigned scale = s_fixed_scale_provider && s_fixed_scale_provider() == 1 ? 1 : s_raster_scale;
++        s_parse_height = FB_HEIGHT * scale;
++        s_parse_width = (FB_WIDTH + (s_wide_parsed ? 2 * MODEL2_WIDE_PAD : 0)) * scale;
+     }
+ }
+ 
+@@ -1472,6 +1477,7 @@ static void fill_triangle(const vertex_t *a, const vertex_t *b, const vertex_t *
+     /* Untextured polygons are one colour for the whole surface. */
+     uint32_t flat = sh->textured ? 0 : shade(sh, sh->poly_luma >> 2);
+ 
++    const unsigned checker_shift = s_render_height == FB_HEIGHT ? 0 : 1;
+     for (int y = min_y; y < max_y; y++) {
+         float py = (float)y + 0.5f;
+         uint32_t *row = fb + (size_t)y * s_destmap_pitch;
+@@ -1493,7 +1499,7 @@ static void fill_triangle(const vertex_t *a, const vertex_t *b, const vertex_t *
+             if (sh->checker) {
+                 const unsigned parity = s_native_rendered ?
+                     s_native_checker_x[x] ^ s_native_checker_y[y] :
+-                    (unsigned)((x >> (s_raster_scale - 1)) ^ s_render_side_pad ^ (y >> (s_raster_scale - 1)));
++                    (unsigned)((x >> checker_shift) ^ s_render_side_pad ^ (y >> checker_shift));
+                 if (!(parity & 1)) continue;
+             }
+ 
+diff --git a/src/video.c b/src/video.c
+index 2a67f42..d4282b6 100644
+--- a/src/video.c
++++ b/src/video.c
+@@ -42,7 +42,7 @@ static uint32_t s_zclip = 0;
+ 
+ #define FB_WIDTH  496
+ #define FB_HEIGHT 384
+-static unsigned s_frame_width, s_frame_height, s_center_pad;
++static unsigned s_frame_width, s_frame_height, s_center_pad, s_frame_scale;
+ static bool s_native_capacity, s_frame_native;
+ static unsigned s_native_x_edge[FB_WIDTH + 1], s_native_y_edge[FB_HEIGHT + 1];
+ bool video_has_native_capacity(void) { return s_native_capacity; }
+@@ -55,6 +55,7 @@ void video_init(void)
+     s_center_pad = 0;
+     s_frame_width = FB_WIDTH * s_internal_scale;
+     s_frame_height = FB_HEIGHT * s_internal_scale;
++    s_frame_scale = s_internal_scale;
+     s_frame_native = s_native_capacity = false;
+     if (geo_native_target_configured()) {
+         s_framebuffer = (uint8_t *)calloc((size_t)MODEL2_NATIVE_MAX_W * MODEL2_NATIVE_MAX_H, 4);
+@@ -514,7 +515,7 @@ static void tilemap_draw_rect(int layer, int pass, int opaque, int win,
+         int tile_row = src_y >> 3;
+         int fine_y = src_y & 7;
+         const size_t stride = s_frame_width;
+-        const unsigned first_y = s_frame_native ? s_native_y_edge[y] : y * s_internal_scale;
++        const unsigned first_y = s_frame_native ? s_native_y_edge[y] : y * s_frame_scale;
+         uint32_t *dst_row = (uint32_t *)s_framebuffer + (size_t)first_y * stride + s_center_pad;
+ 
+         for (int x = x0; x < x1; x++) {
+@@ -551,9 +552,9 @@ static void tilemap_draw_rect(int layer, int pass, int opaque, int win,
+                     for (unsigned xx = first_x; xx < last_x; ++xx) row[xx] = pixel;
+                 }
+             } else {
+-                uint32_t *dst = dst_row + x * s_internal_scale;
++                uint32_t *dst = dst_row + x * s_frame_scale;
+                 dst[0] = pixel;
+-                if (s_internal_scale == 2) {
++                if (s_frame_scale == 2) {
+                     dst[1] = pixel;
+                     dst[stride] = pixel;
+                     dst[stride + 1] = pixel;
+@@ -649,7 +650,8 @@ void video_render_frame(void)
+         s_frame_width = width;
+         s_frame_height = height;
+         s_frame_native = native;
+-        s_center_pad = native ? 0 : (unsigned)geo_frame_side_pad() * s_internal_scale;
++        s_frame_scale = native ? s_internal_scale : height / FB_HEIGHT;
++        s_center_pad = native ? 0 : (unsigned)geo_frame_side_pad() * s_frame_scale;
+         if (native) {
+             /* Exact integer form of ceil(position - 0.5) for square physical
+              * samples, centered in an arbitrary supported drawable width. */
+diff --git a/tests/headless/test_native_host.c b/tests/headless/test_native_host.c
+index cc8870a..5b7f98c 100644
+--- a/tests/headless/test_native_host.c
++++ b/tests/headless/test_native_host.c
+@@ -39,6 +39,12 @@ int main(int argc, char **argv)
+         wait_short();
+         assert(manx_host_copy_frame(pixels, &frame));
+     }
++    assert(!frame.native && frame.width == 496 && frame.height == 384);
++    manx_host_set_fixed_scale(2);
++    for (unsigned attempt = 0; attempt < 300 && frame.height != ManxHeight; ++attempt) {
++        wait_short();
++        assert(manx_host_copy_frame(pixels, &frame));
++    }
+     assert(!frame.native && frame.width == ManxWidth && frame.height == ManxHeight);
+     manx_host_set_input((ManxInput){.gas = 200, .brake = 180, .steering = 122});
+     manx_host_set_active(false);

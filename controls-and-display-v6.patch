@@ -1,0 +1,352 @@
+diff --git a/ports/manx_ios/native/NativeMain.m b/ports/manx_ios/native/NativeMain.m
+--- a/ports/manx_ios/native/NativeMain.m
++++ b/ports/manx_ios/native/NativeMain.m
+@@ -39,7 +39,7 @@
+ @implementation ManxController {
+     id<MTLCommandQueue> _commands;
+     id<MTLRenderPipelineState> _pipeline;
+-    id<MTLTexture> _frameTexture, _wideFrameTexture, _nativeTexture;
++    id<MTLTexture> _frameTexture, _wideFrameTexture, _nativeTexture, _performanceTexture;
+     id<MTLCommandBuffer> _frameInFlight;
+     ManxAudioOutput *_audio;
+     NSMutableData *_bytes;
+@@ -49,10 +49,11 @@
+     CMMotionManager *_motion;
+     double _neutral;
+     NSInteger _orientation;
+-    BOOL _centered, _motionEnabled, _guideWasPressed;
++    BOOL _centered, _motionEnabled, _guideWasPressed, _l3WasPressed;
++    __weak GCExtendedGamepad *_observedPad;
+     BOOL _foreground, _settingsOpen, _smoothDisplay, _raceWide, _nativeRequested;
+     BOOL _nativeTextureUnavailable, _showFPS, _gameEnded, _quitRequested;
+-    NSInteger _bindings[4], _steeringBinding;
++    NSInteger _bindings[4], _renderQuality;
+     uint64_t _lastFPSSampleSequence;
+     unsigned _fpsWindowFrames;
+     double _fpsWindowStart;
+@@ -79,14 +80,17 @@
+     _motion = [CMMotionManager new];
+     _motion.deviceMotionUpdateInterval = 0.01;
+     NSUserDefaults *settings = NSUserDefaults.standardUserDefaults;
+-    [settings registerDefaults:@{@"manx.motion": @YES, @"manx.smoothDisplay": @NO, @"manx.raceWide": @YES, @"manx.nativePixels": @YES}];
++    [settings registerDefaults:@{@"manx.motion": @YES, @"manx.smoothDisplay": @NO, @"manx.raceWide": @YES, @"manx.renderQuality.v6": @0}];
+     _motionEnabled = [settings boolForKey:@"manx.motion"];
+     _smoothDisplay = [settings boolForKey:@"manx.smoothDisplay"];
+     _raceWide = [settings boolForKey:@"manx.raceWide"];
+-    _nativeRequested = [settings boolForKey:@"manx.nativePixels"];
++    _renderQuality = [settings integerForKey:@"manx.renderQuality.v6"];
++    if (_renderQuality < 0 || _renderQuality > 2) _renderQuality = 0;
++    _nativeRequested = _renderQuality == 2;
++    manx_host_set_fixed_scale(_renderQuality == 1 ? 2 : 1);
+     [settings registerDefaults:@{@"manx.fps": @NO, @"manx.bind.gas": @(ManxBindR2),
+         @"manx.bind.brake": @(ManxBindL2), @"manx.bind.coin": @(ManxBindOptions),
+-        @"manx.bind.start": @(ManxBindStartOrA), @"manx.bind.steering": @0}];
++        @"manx.bind.start": @(ManxBindStartOrA)}];
+     _showFPS = [settings boolForKey:@"manx.fps"];
+     [self loadControllerMappings];
+     manx_host_set_race_wide(_raceWide);
+@@ -150,6 +154,9 @@
+     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+     [center addObserver:self selector:@selector(appDidBecomeActive:) name:UIApplicationDidBecomeActiveNotification object:nil];
+     [center addObserver:self selector:@selector(appWillResignActive:) name:UIApplicationWillResignActiveNotification object:nil];
++    [center addObserver:self selector:@selector(controllerDidChange:) name:GCControllerDidConnectNotification object:nil];
++    [center addObserver:self selector:@selector(controllerDidChange:) name:GCControllerDidDisconnectNotification object:nil];
++    [self syncController:[self currentPad]];
+     if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive)
+         [self resume];
+     [self publishDrawableTarget:((MTKView *)self.view).drawableSize];
+@@ -206,15 +213,11 @@
+     [_audio setGameplayPaused:YES];
+     [self resetFPSReading];
+     [self syncMotion];
+-    NSString *mode = _shownFrame.width ? [NSString stringWithFormat:@"%@ · %d×%d",
+-        _shownFrame.native ? @"실제 기기 픽셀 렌더링" : @"2× 내부 렌더링", _shownFrame.width, _shownFrame.height] : @"렌더링 대기";
+-    if (_nativeRequested && !_shownFrame.native && _shownFrame.width)
+-        mode = [mode stringByAppendingString:@" (기기 해상도 미적용)"];
+     UIAlertController *menu = [UIAlertController alertControllerWithTitle:@"리컴프 설정"
+-        message:[@"컨트롤러·화면 설정\n" stringByAppendingString:mode]
++        message:@"왼쪽 스틱은 항상 사용됩니다. 패드에서 Guide 또는 L1 + R1로 이 메뉴를 엽니다."
+         preferredStyle:UIAlertControllerStyleAlert];
+     typeof(self) __weak weakSelf = self;
+-    [menu addAction:[UIAlertAction actionWithTitle:(_motionEnabled ? @"기울기 조향 끄기" : @"기울기 조향 켜기")
++    [menu addAction:[UIAlertAction actionWithTitle:(_motionEnabled ? @"기울기 조향: 켜짐 (눌러 끄기)" : @"기울기 조향: 꺼짐 (눌러 켜기)")
+         style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+         typeof(self) owner = weakSelf;
+         if (!owner) return;
+@@ -222,8 +225,26 @@
+         [NSUserDefaults.standardUserDefaults setBool:owner->_motionEnabled forKey:@"manx.motion"];
+         [owner closeSettings];
+     }]];
+-    [menu addAction:[UIAlertAction actionWithTitle:@"기울기 중심 다시 맞추기" style:UIAlertActionStyleDefault
++    [menu addAction:[UIAlertAction actionWithTitle:@"기울기 중심 재설정 (패드 L3)" style:UIAlertActionStyleDefault
+         handler:^(__unused UIAlertAction *action) { [weakSelf closeSettings]; }]];
++    [menu addAction:[UIAlertAction actionWithTitle:@"화면·FPS 설정" style:UIAlertActionStyleDefault
++        handler:^(__unused UIAlertAction *action) { [weakSelf afterDismissCurrentMenu:^{ [weakSelf openDisplaySettings]; }]; }]];
++    [menu addAction:[UIAlertAction actionWithTitle:@"컨트롤러 버튼 변경" style:UIAlertActionStyleDefault
++        handler:^(__unused UIAlertAction *action) { [weakSelf afterDismissCurrentMenu:^{ [weakSelf openControllerMappings]; }]; }]];
++    [menu addAction:[UIAlertAction actionWithTitle:@"게임 종료" style:UIAlertActionStyleDestructive
++        handler:^(__unused UIAlertAction *action) { [weakSelf afterDismissCurrentMenu:^{ [weakSelf confirmCleanQuit]; }]; }]];
++    [menu addAction:[UIAlertAction actionWithTitle:@"계속" style:UIAlertActionStyleCancel
++        handler:^(__unused UIAlertAction *action) { [weakSelf closeSettings]; }]];
++    [self presentViewController:menu animated:YES completion:nil];
++}
++- (void)openDisplaySettings {
++    NSString *mode = _shownFrame.width ? [NSString stringWithFormat:@"%@ · %d×%d",
++        _shownFrame.native ? @"실제 기기 픽셀 렌더링" : (_shownFrame.height == 384 ? @"성능 우선 1× 렌더링" : @"2× 내부 렌더링"), _shownFrame.width, _shownFrame.height] : @"렌더링 대기";
++    if (_nativeRequested && !_shownFrame.native && _shownFrame.width)
++        mode = [mode stringByAppendingString:@" (기기 해상도 미적용)"];
++    UIAlertController *menu = [UIAlertController alertControllerWithTitle:@"화면·FPS 설정"
++        message:mode preferredStyle:UIAlertControllerStyleAlert];
++    typeof(self) __weak weakSelf = self;
+     [menu addAction:[UIAlertAction actionWithTitle:(_smoothDisplay ? @"선명한 픽셀로 표시" : @"부드럽게 확대")
+         style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+         typeof(self) owner = weakSelf;
+@@ -232,15 +253,9 @@
+         [NSUserDefaults.standardUserDefaults setBool:owner->_smoothDisplay forKey:@"manx.smoothDisplay"];
+         [owner closeSettings];
+     }]];
+-    [menu addAction:[UIAlertAction actionWithTitle:(_nativeRequested ? @"2× 해상도로 전환" : @"실제 기기 해상도로 전환")
++    [menu addAction:[UIAlertAction actionWithTitle:@"3D 렌더링 해상도"
+         style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+-        typeof(self) owner = weakSelf;
+-        if (!owner) return;
+-        owner->_nativeRequested = !owner->_nativeRequested;
+-        owner->_nativeTextureUnavailable = NO;
+-        [NSUserDefaults.standardUserDefaults setBool:owner->_nativeRequested forKey:@"manx.nativePixels"];
+-        [owner publishDrawableTarget:((MTKView *)owner.view).drawableSize];
+-        [owner closeSettings];
++        [weakSelf afterDismissCurrentMenu:^{ [weakSelf openRenderQuality]; }];
+     }]];
+     if (_wideFrameTexture) {
+         [menu addAction:[UIAlertAction actionWithTitle:(_raceWide ? @"레이스 와이드 화면 끄기" : @"레이스 와이드 화면 켜기")
+@@ -263,11 +278,32 @@
+         [owner resetFPSReading];
+         [owner closeSettings];
+     }]];
+-    [menu addAction:[UIAlertAction actionWithTitle:@"컨트롤러 버튼 변경" style:UIAlertActionStyleDefault
+-        handler:^(__unused UIAlertAction *action) { [weakSelf afterDismissCurrentMenu:^{ [weakSelf openControllerMappings]; }]; }]];
+-    [menu addAction:[UIAlertAction actionWithTitle:@"게임 종료" style:UIAlertActionStyleDestructive
+-        handler:^(__unused UIAlertAction *action) { [weakSelf afterDismissCurrentMenu:^{ [weakSelf confirmCleanQuit]; }]; }]];
+     [menu addAction:[UIAlertAction actionWithTitle:@"계속" style:UIAlertActionStyleCancel
++        handler:^(__unused UIAlertAction *action) { [weakSelf closeSettings]; }]];
++    [self presentViewController:menu animated:YES completion:nil];
++}
++- (void)openRenderQuality {
++    UIAlertController *menu = [UIAlertController alertControllerWithTitle:@"3D 렌더링 해상도"
++        message:@"레이스 속도가 느리면 성능 우선 1×를 사용하세요. 기기 해상도는 화면에 맞춰 직접 렌더링합니다."
++        preferredStyle:UIAlertControllerStyleAlert];
++    NSArray<NSString *> *modes = @[@"성능 우선 1× (기본)", @"고화질 2×", @"실제 기기 해상도"];
++    typeof(self) __weak weakSelf = self;
++    [modes enumerateObjectsUsingBlock:^(NSString *name, NSUInteger i, BOOL *stop) {
++        (void)stop;
++        [menu addAction:[UIAlertAction actionWithTitle:((NSInteger)i == self->_renderQuality ? [@"✓ " stringByAppendingString:name] : name)
++            style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
++            typeof(self) owner = weakSelf;
++            if (!owner) return;
++            owner->_renderQuality = (NSInteger)i;
++            owner->_nativeRequested = i == 2;
++            owner->_nativeTextureUnavailable = NO;
++            [NSUserDefaults.standardUserDefaults setInteger:(NSInteger)i forKey:@"manx.renderQuality.v6"];
++            manx_host_set_fixed_scale(i == 1 ? 2 : 1);
++            [owner publishDrawableTarget:((MTKView *)owner.view).drawableSize];
++            [owner closeSettings];
++        }]];
++    }];
++    [menu addAction:[UIAlertAction actionWithTitle:@"취소" style:UIAlertActionStyleCancel
+         handler:^(__unused UIAlertAction *action) { [weakSelf closeSettings]; }]];
+     [self presentViewController:menu animated:YES completion:nil];
+ }
+@@ -284,7 +320,7 @@
+     [shown dismissViewControllerAnimated:YES completion:next];
+ }
+ - (NSArray<NSString *> *)controllerMappingKeys {
+-    return @[@"manx.bind.gas", @"manx.bind.brake", @"manx.bind.coin", @"manx.bind.start", @"manx.bind.steering"];
++    return @[@"manx.bind.gas", @"manx.bind.brake", @"manx.bind.coin", @"manx.bind.start"];
+ }
+ - (void)loadControllerMappings {
+     const NSInteger defaults[] = {ManxBindR2, ManxBindL2, ManxBindOptions, ManxBindStartOrA};
+@@ -294,19 +330,16 @@
+         NSInteger value = [settings integerForKey:keys[i]];
+         _bindings[i] = value >= 0 && value < ManxBindCount ? value : defaults[i];
+     }
+-    const NSInteger steering = [settings integerForKey:keys[4]];
+-    /* v4's right-stick choice stays enabled. Its D-pad-only mode now
+-     * means no optional right stick; left stick is always available. */
+-    _steeringBinding = steering == 1 ? 1 : 0;
+ }
+ - (void)chooseMapping:(NSUInteger)action {
+-    NSArray<NSString *> *actions = @[@"가속", @"브레이크", @"코인", @"시작", @"패드 보조 조향"];
+-    NSArray<NSString *> *choices = action == 4 ? @[@"방향키", @"방향키 + 오른쪽 스틱"] :
++    NSArray<NSString *> *actions = @[@"가속", @"브레이크", @"코인", @"시작"];
++    if (action >= actions.count) { [self closeSettings]; return; }
++    NSArray<NSString *> *choices =
+         @[@"A", @"B", @"X", @"Y", @"L1", @"R1", @"L2", @"R2", @"옵션 / Select", @"메뉴 / Start", @"A 또는 Start"];
+-    NSInteger current = action == 4 ? _steeringBinding : _bindings[action];
++    NSInteger current = _bindings[action];
+     UIAlertController *menu = [UIAlertController alertControllerWithTitle:actions[action]
+-        message:(action == 4 ? @"왼쪽 스틱을 움직이면 보조 조향이나 기울기보다 항상 우선합니다." :
+-            @"가이드 버튼은 설정 열기용으로 유지됩니다.") preferredStyle:UIAlertControllerStyleAlert];
++        message:@"설정: Guide 또는 L1 + R1 · 기울기 중심 재설정: L3"
++        preferredStyle:UIAlertControllerStyleAlert];
+     typeof(self) __weak weakSelf = self;
+     [choices enumerateObjectsUsingBlock:^(NSString *name, NSUInteger i, BOOL *stop) {
+         (void)stop;
+@@ -327,7 +360,7 @@
+ - (void)openControllerMappings {
+     UIAlertController *menu = [UIAlertController alertControllerWithTitle:@"컨트롤러 버튼 변경"
+         message:nil preferredStyle:UIAlertControllerStyleAlert];
+-    NSArray<NSString *> *titles = @[@"가속", @"브레이크", @"코인", @"시작", @"패드 보조 조향"];
++    NSArray<NSString *> *titles = @[@"가속", @"브레이크", @"코인", @"시작"];
+     typeof(self) __weak weakSelf = self;
+     [titles enumerateObjectsUsingBlock:^(NSString *name, NSUInteger i, BOOL *stop) {
+         (void)stop;
+@@ -396,21 +429,54 @@
+     ((MTKView *)self.view).paused = YES;
+ }
+ 
++- (GCExtendedGamepad *)currentPad {
++    for (GCController *controller in GCController.controllers)
++        if (controller.extendedGamepad) return controller.extendedGamepad;
++    return nil;
++}
++- (void)controllerDidChange:(NSNotification *)note {
++    (void)note;
++    dispatch_async(dispatch_get_main_queue(), ^{ [self syncController:[self currentPad]]; });
++}
++- (void)syncController:(GCExtendedGamepad *)pad {
++    BOOL connected = pad != nil;
++    if (_touch.hidden != connected) _held = 0;
++    _touch.hidden = connected || _gameEnded || _quitRequested;
++    _settingsButton.hidden = connected || _gameEnded || _quitRequested;
++    if (_observedPad == pad) return;
++    _observedPad.buttonHome.pressedChangedHandler = nil;
++    _observedPad.buttonHome.preferredSystemGestureState = GCSystemGestureStateEnabled;
++    _observedPad = pad;
++    _guideWasPressed = NO;
++    _l3WasPressed = NO;
++    /* iOS may still reserve Home; shoulders provide an in-game fallback. */
++    pad.buttonHome.preferredSystemGestureState = GCSystemGestureStateDisabled;
++    typeof(self) __weak weakSelf = self;
++    __weak GCExtendedGamepad *weakPad = pad;
++    pad.buttonHome.pressedChangedHandler = ^(__unused GCControllerButtonInput *button,
++        __unused float value, BOOL pressed) {
++        if (!pressed) return;
++        dispatch_async(dispatch_get_main_queue(), ^{
++            typeof(self) owner = weakSelf;
++            GCExtendedGamepad *eventPad = weakPad;
++            if (owner && eventPad && owner->_observedPad == eventPad) [owner openSettings];
++        });
++    };
++}
+ - (void)updateInputs {
+-    GCExtendedGamepad *pad = nil;
+-    for (GCController *controller in GCController.controllers)
+-        if ((pad = controller.extendedGamepad)) break;
+-    if (_touch.hidden != (pad != nil)) _held = 0;
+-    _touch.hidden = pad != nil;
+-    /* Keep the settings button reachable even on pads which reserve Home for iOS. */
+-    BOOL guide = pad.buttonHome.isPressed;
++    GCExtendedGamepad *pad = [self currentPad];
++    [self syncController:pad];
++    const BOOL guide = pad.buttonHome.isPressed ||
++        (pad.leftShoulder.isPressed && pad.rightShoulder.isPressed);
+     if (guide && !_guideWasPressed && !_settingsOpen) [self openSettings];
+     _guideWasPressed = guide;
++    BOOL l3 = pad.leftThumbstickButton.isPressed;
++    if (l3 && !_l3WasPressed && _foreground && !_settingsOpen) _centered = NO;
++    _l3WasPressed = l3;
+     if (!_foreground || _settingsOpen) return;
+     int discrete = pad ? ((int)pad.dpad.right.isPressed - (int)pad.dpad.left.isPressed)
+                        : (!!(_held & 2) - !!(_held & 1));
+     const double leftStick = pad ? pad.leftThumbstick.xAxis.value : 0;
+-    const double rightStick = pad && _steeringBinding == 1 ? pad.rightThumbstick.xAxis.value : 0;
+     double tilt = 0;
+     BOOL haveTilt = NO;
+     CMDeviceMotion *sample = _motion.deviceMotion;
+@@ -428,7 +494,7 @@
+         tilt = copysign(fmin(1, fmax(0, fabs(delta) - 1.5) / 13.5), delta);
+         haveTilt = YES;
+     }
+-    const double lean = manx_choose_lean(leftStick, discrete, rightStick, tilt, haveTilt);
++    const double lean = manx_choose_lean(leftStick, discrete, tilt, haveTilt);
+     ManxInput input = {
+         .gas = pad ? lround(255 * manxPadBindingValue(pad, _bindings[0])) : (_held & 8 ? 255 : 0),
+         .brake = pad ? lround(255 * manxPadBindingValue(pad, _bindings[1])) : (_held & 4 ? 255 : 0),
+@@ -469,8 +535,19 @@
+             }
+         }
+         activeTexture = _nativeTexture;
+-    }
+-    if (!activeTexture) return;
++    } else if (frameHeight == 384) {
++        if (frameWidth != 496 && frameWidth != 834) return;
++        if (!_performanceTexture || _performanceTexture.width != (NSUInteger)frameWidth) {
++            MTLTextureDescriptor *target = [MTLTextureDescriptor
++                texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:frameWidth height:frameHeight mipmapped:NO];
++            target.storageMode = MTLStorageModeShared;
++            target.usage = MTLTextureUsageShaderRead;
++            _performanceTexture = [view.device newTextureWithDescriptor:target];
++        }
++        activeTexture = _performanceTexture;
++    }
++    if (!activeTexture || activeTexture.width != (NSUInteger)frameWidth ||
++        activeTexture.height != (NSUInteger)frameHeight) return;
+     MTLRenderPassDescriptor *pass = view.currentRenderPassDescriptor;
+     id<CAMetalDrawable> drawable = view.currentDrawable;
+     if (!pass || !drawable)
+diff --git a/ports/manx_ios/native/ManxInputPolicy.h b/ports/manx_ios/native/ManxInputPolicy.h
+--- a/ports/manx_ios/native/ManxInputPolicy.h
++++ b/ports/manx_ios/native/ManxInputPolicy.h
+@@ -10,16 +10,14 @@
+ }
+ 
+ /* Active left stick always wins, independent of tilt and the secondary
+- * binding. Keep deliberate digital steering ahead of optional right stick,
++ * binding. Keep deliberate digital steering ahead of tilt,
+  * and only fall back to tilt while all manual controls are idle. */
+-static inline double manx_choose_lean(double left_stick, int discrete, double right_stick,
++static inline double manx_choose_lean(double left_stick, int discrete,
+                                      double tilt, int tilt_available)
+ {
+     left_stick = manx_clamp_axis(left_stick);
+     if (fabs(left_stick) >= 0.15) return left_stick;
+     if (discrete) return discrete < 0 ? -1.0 : 1.0;
+-    right_stick = manx_clamp_axis(right_stick);
+-    if (fabs(right_stick) >= 0.15) return right_stick;
+     return tilt_available ? manx_clamp_axis(tilt) : 0;
+ }
+ static inline uint8_t manx_bank_byte(double lean)
+diff --git a/tests/headless/test_manx_input_policy.c b/tests/headless/test_manx_input_policy.c
+--- a/tests/headless/test_manx_input_policy.c
++++ b/tests/headless/test_manx_input_policy.c
+@@ -3,18 +3,18 @@
+ 
+ int main(void)
+ {
+-    assert(manx_choose_lean(-0.7, 1, 0.9, 1.0, 1) == -0.7);
+-    assert(manx_choose_lean(0.7, -1, -0.9, -1.0, 0) == 0.7);
+-    assert(manx_choose_lean(0.15, -1, -0.9, -1.0, 1) == 0.15);
+-    assert(manx_choose_lean(-0.15, 1, 0.9, 1.0, 0) == -0.15);
+-    assert(manx_choose_lean(0.1499, -1, 0.9, 1.0, 1) == -1.0);
+-    assert(manx_choose_lean(0.08, 0, -0.8, 0.9, 1) == -0.8);
+-    assert(manx_choose_lean(0.08, 0, -0.1499, 0.95, 1) == 0.95);
+-    assert(manx_choose_lean(0.08, 0, -0.1499, 0.95, 0) == 0.0);
+-    assert(manx_choose_lean(NAN, 0, -0.8, NAN, 0) == -0.8);
+-    assert(manx_choose_lean(INFINITY, 0, NAN, -3.0, 1) == -1.0);
+-    assert(manx_choose_lean(2.0, -1, 0.9, NAN, 1) == 1.0);
+-    assert(manx_choose_lean(NAN, 0, NAN, NAN, 1) == 0.0);
++    assert(manx_choose_lean(-0.7, 1, 1.0, 1) == -0.7);
++    assert(manx_choose_lean(0.7, -1, -1.0, 0) == 0.7);
++    assert(manx_choose_lean(0.15, -1, 1.0, 1) == 0.15);
++    assert(manx_choose_lean(-0.15, 1, 1.0, 0) == -0.15);
++    assert(manx_choose_lean(0.1499, -1, 1.0, 1) == -1.0);
++    assert(manx_choose_lean(0.08, 1, -0.9, 1) == 1.0);
++    assert(manx_choose_lean(0.08, 0, 0.95, 1) == 0.95);
++    assert(manx_choose_lean(0.08, 0, 0.95, 0) == 0.0);
++    assert(manx_choose_lean(NAN, 0, NAN, 0) == 0.0);
++    assert(manx_choose_lean(INFINITY, 0, -3.0, 1) == -1.0);
++    assert(manx_choose_lean(2.0, -1, NAN, 1) == 1.0);
++    assert(manx_choose_lean(NAN, 0, NAN, 1) == 0.0);
+     assert(manx_bank_byte(0) == 128);
+     assert(manx_bank_byte(-1) == 255);
+     assert(manx_bank_byte(1) == 1);
