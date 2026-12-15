@@ -1,45 +1,37 @@
-name: Manx TT private iPhoneOS build
+name: Manx Metal synthetic validation
 on:
   workflow_dispatch:
-    inputs:
-      input_asset_id:
-        description: Asset ID of the approved private input ZIP
-        required: true
-        type: string
-      input_sha256:
-        description: SHA-256 of the approved private input ZIP
-        required: true
-        type: string
-permissions: {}
+permissions:
+  contents: read
 concurrency:
-  group: manx-private-ipa
+  group: manx-metal-synthetic-validation
   cancel-in-progress: false
 jobs:
-  build:
-    if: github.repository == 'ajellia81-cmd/manx-tt-ios-public-build' && github.event.repository.private == false && github.ref == 'refs/heads/dot/ios-native-pixels-dec15' && github.run_attempt == 1
-    runs-on: macos-26
-    timeout-minutes: 30
+  synthetic:
+    if: ${{ github.event.repository.private == false && github.repository == 'ajellia81-cmd/manx-tt-ios-public-build' && github.ref == 'refs/heads/dot/manx-metal-proof-dec15' && github.run_attempt == 1 }}
+    runs-on: macos-15
+    timeout-minutes: 8
     defaults:
       run:
         shell: bash
     steps:
-      - name: Prepare pinned public source
+      - name: Verify standard Arm64 macOS environment
+        run: test "$(uname -s)" = Darwin && test "$(uname -m)" = arm64
+      - name: Read synthetic proof checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+          submodules: false
+          lfs: false
+      - name: Generate fresh synthetic fixtures from verified public source
         run: |
           set -euo pipefail
-          umask 077
-          test "$(uname -m)" = arm64
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
-          xcrun --sdk iphoneos --find clang >/dev/null
-          xcrun --sdk iphoneos --find metal >/dev/null
-          xcrun --sdk iphoneos --find metallib >/dev/null
-          work="$RUNNER_TEMP/manx-private"
-          mkdir "$work"
-          cd "$work"
-          git clone -q "https://github.com/$GITHUB_REPOSITORY.git" config
-          git -C config checkout -q --detach "$GITHUB_SHA"
-          git clone -q --filter=blob:none https://github.com/sp00nznet/model2recomp.git source
-          git -C source checkout -q --detach 25515ef77dacfcfe728d0b5391c5d63717538e28
+          git init -q source
+          git -C source fetch -q --depth 1 https://github.com/sp00nznet/model2recomp.git 25515ef77dacfcfe728d0b5391c5d63717538e28
+          git -C source checkout -q --detach FETCH_HEAD
+          test "$(git -C source rev-parse HEAD)" = 25515ef77dacfcfe728d0b5391c5d63717538e28
+          ln -s . config
           git -C source apply --check ../config/revd.patch
           git -C source apply ../config/revd.patch
           git -C source apply --check ../config/device-followup.patch
@@ -58,241 +50,16 @@ jobs:
           git -C source apply ../config/feedback-v7.patch
           git -C source apply --check ../config/guide-popup-v8.patch ../config/geometry-bands-v8.patch
           git -C source apply ../config/guide-popup-v8.patch ../config/geometry-bands-v8.patch
-          printf '%s  %s\n' '094d4f9dafaac3e7f07526c307e36f261fa74fc252ad56909e275e8f1d739f28' config/native-and-touch-v9.patch | shasum -a 256 -c -
           git -C source apply --check ../config/native-and-touch-v9.patch
           git -C source apply ../config/native-and-touch-v9.patch
-          printf '%s  %s\n' 'f302ea3bb0d31632a208461084a36704a368aed543af625e8c9e6bda68f7121b' config/analog-perf-audio-v10.patch | shasum -a 256 -c -
           git -C source apply --check ../config/analog-perf-audio-v10.patch
           git -C source apply ../config/analog-perf-audio-v10.patch
-          printf '%s  %s\n' 'a648d59b425197aee0b21666877184168299961e90bc8cee576012b5a4f66d44' config/native-decoded-textures-v11.patch | shasum -a 256 -c -
           git -C source apply --check ../config/native-decoded-textures-v11.patch
           git -C source apply ../config/native-decoded-textures-v11.patch
-          (cd source && cc -std=c17 -Wall -Wextra -Werror -DMANX_LOCAL_SCSP -I include tests/headless/test_manx_timer_02.c src/timer.c -o "$work/test-manx-sound-timers")
-          "$work/test-manx-sound-timers"
-          python3 -c 'from pathlib import Path; p=Path("source/ports/manx_ios/native/build_iphoneos.sh"); s=p.read_text(); old=chr(34)+"2"+chr(34)+", CFBundleShortVersionString="+chr(34)+"0.2"+chr(34); new=old.replace(chr(34)+"2"+chr(34),chr(34)+"11"+chr(34)).replace("0.2","0.11"); assert s.count(old)==1; p.write_text(s.replace(old,new))'
-          (cd source && cc -std=c17 -Wall -Wextra -Werror tests/headless/test_manx_input_policy.c -lm -o "$work/test-manx-input-policy")
-          "$work/test-manx-input-policy"
-          (cd source && python3 tests/headless/test_manx_twin_audio.py)
-          git clone -q --filter=blob:none https://github.com/trzy/Supermodel.git sound
-          git -C sound checkout -q --detach a1e8fba21f6c28829a10e1bf734c315a7f9bc968
-      - name: Check private delivery access before compiling
-        env:
-          GH_TOKEN: ${{ secrets.MANX_IPA_WRITE_TOKEN }}
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP/manx-private"
-          repo=ajellia81-cmd/manx-tt-ios-private-delivery
-          test -n "$GH_TOKEN"
-          test "$(gh api "repos/$repo" --jq .visibility 2>private.log)" = private
-          test "$(gh api "repos/$repo" --jq .permissions.push 2>private.log)" = true
-      - name: Read approved private input
-        env:
-          GH_TOKEN: ${{ secrets.MANX_INPUT_READ_TOKEN }}
-          INPUT_ID: ${{ inputs.input_asset_id }}
-          INPUT_SHA: ${{ inputs.input_sha256 }}
-        run: |
-          set -euo pipefail
-          umask 077
-          cd "$RUNNER_TEMP/manx-private"
-          repo=ajellia81-cmd/manx-tt-ios-private
-          fail() { printf '::error::Manx private input: %s\n' "$1"; exit 1; }
-          [[ "$INPUT_ID" =~ ^[0-9]+$ && "$INPUT_SHA" =~ ^[0-9a-fA-F]{64}$ ]] || fail invalid-request
-          test -n "$GH_TOKEN" || fail read-credential-unavailable
-          visibility=$(gh api "repos/$repo" --jq .visibility 2>private.log) || fail repository-access
-          test "$visibility" = private || fail unexpected-repository-visibility
-          size=$(gh api "repos/$repo/releases/assets/$INPUT_ID" --jq .size 2>private.log) || fail asset-metadata-access
-          [[ "$size" =~ ^[1-9][0-9]{0,8}$ && "$size" -le 100000000 ]] || fail unexpected-asset-size
-          gh api -H 'Accept: application/octet-stream' "repos/$repo/releases/assets/$INPUT_ID" >input.zip 2>private.log || fail asset-download
-          received_size=$(wc -c <input.zip | tr -d '[:space:]')
-          test "$received_size" = "$size" || fail downloaded-size-mismatch
-          test "$(shasum -a 256 input.zip | cut -d' ' -f1)" = "$(printf '%s' "$INPUT_SHA" | tr '[:upper:]' '[:lower:]')" || fail downloaded-digest-mismatch
-      - name: Stage-inputs
-        run: |
-          set -eu
-          cd "$RUNNER_TEMP/manx-private"
-          bash config/ci_step.sh Stage-inputs python3 config/stage_inputs.py input.zip roms
-      - name: i960
-        run: |
-          set -eu
-          cd "$RUNNER_TEMP/manx-private/source"
-          bash ../config/ci_step.sh i960 python3 tools/i960_lifter.py ../roms/program.bin ../recomp game --hints ports/manx_ios/revd_i960_entries.txt
-      - name: SCSP
-        run: |
-          set -eu
-          cd "$RUNNER_TEMP/manx-private/source"
-          bash ../config/ci_step.sh SCSP ports/manx_ios/audio/build_local_scsp.sh ../sound ../arm64-scsp iphoneos
-      - name: Clang-link
-        id: manx_clang
-        run: |
-          set -eu
-          cd "$RUNNER_TEMP/manx-private"
-          umask 077
-          diag="$PWD/clang-private"
-          mkdir -m 700 "$diag"
-          export MANX_DIAG_DIR="$diag"
-          cat >"$diag/xcrun" <<'SHIM'
-          #!/bin/bash
-          set -eu
-          phase=SDK-discovery
-          if [[ "${3:-}" == clang ]]; then
-            phase=C-and-final-link
-            for arg in "$@"; do
-              case "$arg" in
-                */examples/corpus/main.c) phase=Corpus-C ;;
-                */NativeMain.m) phase=UIKit-Objective-C ;;
-                */ManxAudioOutput.m) phase=Audio-Objective-C ;;
-              esac
-            done
-          fi
-          printf '%s\n' "$phase" >"$MANX_DIAG_DIR/phase"
-          exec /usr/bin/xcrun "$@"
-          SHIM
-          chmod 700 "$diag/xcrun"
-          rc=0
-          PATH="$diag:$PATH" bash config/ci_native.sh clang-link >"$diag/clang.log" 2>&1 || rc=$?
-          if test "$rc" -ne 0; then
-            phase=Setup
-            if test -s "$diag/phase"; then phase=$(<"$diag/phase"); fi
-            case "$phase" in
-              Setup|SDK-discovery|Corpus-C|UIKit-Objective-C|Audio-Objective-C|C-and-final-link) ;;
-              *) phase=Unknown ;;
-            esac
-            cstage=$(LC_ALL=C grep -E '^MANX_PUBLIC_STAGE_(PcmQueue|NativePlatform|model2recomp|i960|bus|func_table|video|geometry|copro|sound|io|timer|eeprom|Generated|FinalLink)$' "$diag/clang.log" | tail -n 1 || true)
-            if test -n "$cstage"; then phase=${cstage#MANX_PUBLIC_STAGE_}; fi
-            kind=other
-            log="$diag/clang.log"
-            if LC_ALL=C grep -Eiq 'undefined symbols|undefined reference' "$log"; then kind=undefined-symbol;
-            elif LC_ALL=C grep -Eiq 'duplicate symbol|multiple definition' "$log"; then kind=duplicate-symbol;
-            elif LC_ALL=C grep -Eiq 'file not found|no such file|library not found|framework not found' "$log"; then kind=missing-file;
-            elif LC_ALL=C grep -Eiq 'undeclared|implicit declaration|call to undeclared function' "$log"; then kind=undeclared;
-            elif LC_ALL=C grep -Eiq 'incompatible|cannot initialize|cannot convert' "$log"; then kind=type-mismatch;
-            elif LC_ALL=C grep -Eiq 'not available|is unavailable' "$log"; then kind=unavailable;
-            elif LC_ALL=C grep -Eiq 'argument list too long|too many arguments' "$log"; then kind=argument-limit;
-            elif LC_ALL=C grep -Eiq 'unsupported option|unknown argument|invalid argument' "$log"; then kind=unsupported-flag;
-            elif LC_ALL=C grep -Eiq 'invalid instruction|unknown mnemonic|invalid operand' "$log"; then kind=target-instruction;
-            elif LC_ALL=C grep -Eiq 'error:' "$log"; then kind=compiler-error;
-            fi
-            printf 'Clang-link substage=%s category=%s exit=%d\n' "$phase" "$kind" "$rc"
-            LC_ALL=C grep -E '(/|^)(NativePlatform\.c|PcmQueue\.c|model2recomp\.c|i960\.c|bus\.c|func_table\.c|video\.c|geometry\.c|copro\.c|sound\.c|io\.c|timer\.c|eeprom\.c):[0-9]{1,6}:[0-9]{1,5}: (fatal )?error:' "$log" \
-              | sed -nE 's@^.*(/|^)(NativePlatform\.c|PcmQueue\.c|model2recomp\.c|i960\.c|bus\.c|func_table\.c|video\.c|geometry\.c|copro\.c|sound\.c|io\.c|timer\.c|eeprom\.c):([0-9]{1,6}):[0-9]{1,5}: (fatal )?error:.*$@Clang-link public-error-location=\2:\3@p' \
-              | head -n 4 || true
-            if test "$kind" = undefined-symbol; then
-              python3 - "$log" <<'FILTER'
-          from pathlib import Path
-          import re
-          import sys
-
-          def public_link_names():
-              paths = (Path("source/src"), Path("source/include"), Path("source/ports/manx_ios"),
-                       Path("source/examples/corpus"), Path("sound/Src/Sound"),
-                       Path("sound/Src/CPU/68K/Musashi"))
-              tokens = set()
-              for root in paths:
-                  for f in root.rglob("*"):
-                      if f.is_file() and not f.is_symlink() and f.suffix in {".c", ".h", ".m", ".cpp", ".hpp"}:
-                          tokens.update(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", f.read_text(errors="replace")))
-              base = {"_main", "___gxx_personality_v0", "___objc_personality_v0", "___stack_chk_fail",
-                      "___stack_chk_guard", "___isPlatformVersionAtLeast", "___cxa_pure_virtual",
-                      "___cxa_atexit", "___cxa_guard_acquire", "___cxa_guard_release", "_objc_msgSend",
-                      "_objc_retain", "_objc_release", "_objc_storeStrong", "_objc_autoreleaseReturnValue"}
-              for prefix in ("_OBJC_CLASS_$_", "_OBJC_METACLASS_$_", "_OBJC_PROTOCOL_$_"):
-                  base.update(prefix + t for t in tokens)
-              return base | {"_" + t for t in tokens}
-
-          names = public_link_names()
-          found = set()
-          in_undefined_block = False
-          for line in Path(sys.argv[1]).read_text(errors="replace").splitlines():
-              if re.match(r"^\s*(?:ld:\s*)?Undefined symbols?(?: for architecture [A-Za-z0-9_]+)?:\s*$", line, re.I):
-                  in_undefined_block = True
-                  continue
-              if not in_undefined_block:
-                  continue
-              if line.lstrip().startswith(("ld:", "clang:")):
-                  break
-              symbol = re.fullmatch(r'\s*"([A-Za-z_$][A-Za-z0-9_$]{0,127})", referenced from:\s*', line)
-              if symbol:
-                  found.add(symbol[1])
-          for name in sorted(found & names)[:24]:
-              print(f"Clang-link public-undefined-symbol={name}")
-          print(f"Clang-link undisclosed-symbol-count={len(found - names)}")
-          FILTER
-            fi
-          else
-            printf 'Clang-link exit=0\n'
-          fi
-          if test "$rc" -ne 0 && test "$phase" = FinalLink; then
-            python3 - "$diag/clang.log" "$PWD/ManxTT-link-diagnostic.txt" <<'REPORT'
-          from pathlib import Path
-          import re
-          import sys
-
-          # Keep only short driver/linker error headers; never copy contextual
-          # lines, quoted guest symbols, command lines, or diagnostic excerpts.
-          retained = []
-          for line in Path(sys.argv[1]).read_text(errors="replace").splitlines():
-              line = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", line)
-              if not re.match(r"^(?:(?:ld|ld64|ld-classic): |clang(?:\+\+)?: (?:fatal )?error: )", line):
-                  continue
-              if not re.search(r"error|failed|fatal|assert|not |cannot|invalid|unsupported|unknown|malformed|missing|duplicate|too (?:large|many)", line, re.I):
-                  continue
-              # Remove paths, hexadecimal addresses, and generated-function
-              # identifiers, including cases in which they appear inline.
-              line = re.sub(r"(?:[A-Za-z]:)?/(?:[^\s\"'<>:,]+/?)+", "<path>", line)
-              line = re.sub(r"\b0x[0-9A-Fa-f]+\b", "<address>", line)
-              line = re.sub(r"\b(?:_?game_(?:func|code|sub|loc|entry)_)[A-Za-z0-9_]+\b", "<generated-symbol>", line)
-              line = re.sub(r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b", "<credential>", line)
-              if len(line) <= 420 and line not in retained:
-                  retained.append(line)
-              if len(retained) == 12:
-                  break
-          if retained:
-              Path(sys.argv[2]).write_text("Manx TT iPhoneOS final link: filtered error headers only\n" + "\n".join(retained) + "\n")
-          REPORT
-          fi
-          rm -rf -- "$diag"
-          exit "$rc"
-      - name: Preserve filtered link diagnostics privately
-        if: failure() && steps.manx_clang.outcome == 'failure'
-        env:
-          GH_TOKEN: ${{ secrets.MANX_IPA_WRITE_TOKEN }}
-        run: |
-          set -euo pipefail
-          umask 077
-          cd "$RUNNER_TEMP/manx-private"
-          report=ManxTT-link-diagnostic.txt
-          test -s "$report" || exit 0
-          test "$(wc -c < "$report")" -le 5500
-          repo=ajellia81-cmd/manx-tt-ios-private-delivery
-          test -n "$GH_TOKEN"
-          test "$(gh api "repos/$repo" --jq .visibility 2>private.log)" = private
-          tag="manx-link-diagnostic-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          gh release create "$tag" "$report" --repo "$repo" --draft --title 'Manx TT filtered final-link diagnostic' --notes 'No game files or raw logs' >private.log 2>&1
-      - name: Metal
-        run: |
-          set -eu
-          cd "$RUNNER_TEMP/manx-private"
-          bash config/ci_step.sh Metal bash config/ci_native.sh metal
-      - name: Package-check
-        run: |
-          set -eu
-          cd "$RUNNER_TEMP/manx-private"
-          bash config/ci_step.sh Package-check bash config/ci_native.sh package
-      - name: Deliver and verify the private IPA
-        env:
-          GH_TOKEN: ${{ secrets.MANX_IPA_WRITE_TOKEN }}
-        run: |
-          set -euo pipefail
-          umask 077
-          cd "$RUNNER_TEMP/manx-private"
-          repo=ajellia81-cmd/manx-tt-ios-private-delivery
-          test -n "$GH_TOKEN"
-          test "$(gh api "repos/$repo" --jq .visibility 2>private.log)" = private
-          tag="manx-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          ipa=ManxTT-RevD-Twin-unsigned.ipa
-          gh release create "$tag" "output/$ipa" --repo "$repo" --draft --title 'Manx TT Rev D Twin unsigned IPA' --notes 'Private personal build' >private.log 2>&1
-          gh release download "$tag" --repo "$repo" --pattern "$ipa" --output verified.ipa >private.log 2>&1
-          cmp -s "output/$ipa" verified.ipa
-      - name: Clean up the private files
-        if: always()
-        run: rm -rf -- "$RUNNER_TEMP/manx-private"
+          (cd manx-metal-proof && sh make_cpu_fixture.sh ../source --write-fixtures)
+      - name: Compile for macOS and iPhoneOS even if GPU is unavailable
+        working-directory: manx-metal-proof
+        run: sh ci_metal.sh compile
+      - name: Compare on runner GPU if visible
+        working-directory: manx-metal-proof
+        run: sh ci_metal.sh compare
