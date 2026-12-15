@@ -1,0 +1,179 @@
+--- a/include/model2recomp/video.h
++++ b/include/model2recomp/video.h
+@@ -50,6 +50,12 @@
+ const uint16_t *video_get_colorxlat(void);
+ const uint8_t  *video_get_lumaram(void);
+ const uint32_t *video_get_texture_ram(int bank);
++#if (defined(MANX_NATIVE_HOST) && defined(__APPLE__)) || defined(MANX_TEST_NATIVE_TEXTURE_CACHE)
++#define MANX_DECODED_TEXTURES 1
++/* Guest worker only; no texture writes occur during geometry band dispatch. */
++void video_prepare_native_textures(bool native);
++const uint8_t *video_get_native_texture(int bank);
++#endif
+ 
+ /* --- Geometry engine / 3D rasterizer (geometry.c) --- */
+ 
+--- a/src/video.c
++++ b/src/video.c
+@@ -28,6 +28,57 @@
+ static uint16_t *s_fbvramB = NULL;      /* 512x400 x 16bpp bank B */
+ static uint32_t *s_textureram0 = NULL;  /* 2MB texture RAM 0 */
+ static uint32_t *s_textureram1 = NULL;  /* 2MB texture RAM 1 */
++#ifdef MANX_DECODED_TEXTURES
++enum { ManxRawTextureWords = 0x200000 / 4, ManxDecodedTextureBytes = ManxRawTextureWords * 8 };
++static uint8_t *s_decoded_textures[2];
++static bool s_decoded_active, s_decoded_unavailable, s_decoded_dirty[2];
++
++static inline void manx_decode_texture_word(uint8_t *dest, uint32_t index, uint32_t packed)
++{
++    /* Two rows of four nibbles per raw dword. Store ready-to-filter
++     * intensity, not RGB: the guest palette and luma RAM still apply. */
++    const size_t pos = (size_t)(index >> 8) * 2048 + (index & 255) * 4;
++    uint8_t *a = dest + pos, *b = a + 1024;
++    a[0] = (uint8_t)((packed >> 8) & 0xf0);
++    a[1] = (uint8_t)((packed >> 4) & 0xf0);
++    a[2] = (uint8_t)((packed >> 24) & 0xf0);
++    a[3] = (uint8_t)((packed >> 20) & 0xf0);
++    b[0] = (uint8_t)(packed & 0xf0);
++    b[1] = (uint8_t)((packed << 4) & 0xf0);
++    b[2] = (uint8_t)((packed >> 16) & 0xf0);
++    b[3] = (uint8_t)((packed >> 12) & 0xf0);
++}
++
++void video_prepare_native_textures(bool native)
++{
++    if (!native) { s_decoded_active = false; return; }
++    if (s_decoded_active || s_decoded_unavailable || !s_textureram0 || !s_textureram1) return;
++    if (!s_decoded_textures[0]) {
++        for (unsigned bank = 0; bank < 2; ++bank)
++            s_decoded_textures[bank] = malloc(ManxDecodedTextureBytes);
++        if (!s_decoded_textures[0] || !s_decoded_textures[1]) {
++            free(s_decoded_textures[0]); free(s_decoded_textures[1]);
++            s_decoded_textures[0] = s_decoded_textures[1] = NULL;
++            s_decoded_unavailable = true;
++            return;
++        }
++        s_decoded_dirty[0] = s_decoded_dirty[1] = true;
++    }
++    for (unsigned bank = 0; bank < 2; ++bank) {
++        if (!s_decoded_dirty[bank]) continue;
++        const uint32_t *ram = bank ? s_textureram1 : s_textureram0;
++        for (uint32_t i = 0; i < ManxRawTextureWords; ++i)
++            manx_decode_texture_word(s_decoded_textures[bank], i, ram[i]);
++        s_decoded_dirty[bank] = false;
++    }
++    s_decoded_active = true;
++}
++
++const uint8_t *video_get_native_texture(int bank)
++{
++    return s_decoded_active ? s_decoded_textures[bank != 0] : NULL;
++}
++#endif
+ static uint8_t  *s_lumaram = NULL;      /* 32KB luma RAM (one byte per dword slot) */
+ static uint16_t *s_palram = NULL;       /* 16KB palette RAM */
+ static uint16_t *s_colorxlat = NULL;    /* 48KB color translate RAM */
+@@ -85,6 +136,12 @@
+     free(s_fbvramB);      s_fbvramB = NULL;
+     free(s_textureram0);  s_textureram0 = NULL;
+     free(s_textureram1);  s_textureram1 = NULL;
++#ifdef MANX_DECODED_TEXTURES
++    free(s_decoded_textures[0]); free(s_decoded_textures[1]);
++    s_decoded_textures[0] = s_decoded_textures[1] = NULL;
++    s_decoded_active = s_decoded_unavailable = false;
++    s_decoded_dirty[0] = s_decoded_dirty[1] = false;
++#endif
+     free(s_lumaram);       s_lumaram = NULL;
+     free(s_palram);       s_palram = NULL;
+     free(s_colorxlat);    s_colorxlat = NULL;
+@@ -312,10 +369,18 @@
+     if (index >= 0x200000 / 4)
+         return;
+ 
+-    if (offset & 1)
+-        ram[index] = (ram[index] & 0x0000FFFF) | ((data & 0xFFFF) << 16);
+-    else
+-        ram[index] = (ram[index] & 0xFFFF0000) | (data & 0xFFFF);
++    const uint32_t before = ram[index];
++    const uint32_t after = offset & 1 ?
++        (before & 0x0000FFFF) | ((data & 0xFFFF) << 16) :
++        (before & 0xFFFF0000) | (data & 0xFFFF);
++    ram[index] = after;
++#ifdef MANX_DECODED_TEXTURES
++    if (before != after && s_decoded_textures[0]) {
++        const bool bank = ram == s_textureram1;
++        if (s_decoded_active) manx_decode_texture_word(s_decoded_textures[bank], index, after);
++        else s_decoded_dirty[bank] = true;
++    }
++#endif
+ }
+ 
+ void tex0_write(uint32_t offset, uint32_t data) { texram_write(s_textureram0, offset, data); }
+--- a/src/geometry.c
++++ b/src/geometry.c
+@@ -1234,6 +1234,9 @@
+     bool            translucent;
+     uint8_t         checker;
+     const uint32_t *sheet[2];       /* mip levels alternate between the two */
++#ifdef MANX_DECODED_TEXTURES
++    const uint8_t *decoded[2];
++#endif
+     uint32_t        texx, texy;
+     uint32_t        texwidth, texheight;
+     uint8_t         wrapx, wrapy, mirrorx, mirrory;
+@@ -1390,10 +1393,30 @@
+         else               { v1 = v0; v0--;  vfrac = 0x100; }
+     }
+ 
+-    t00 = get_texel(tex_x, tex_y, (int)u0, (int)v0, sheet) << 4;
+-    t01 = get_texel(tex_x, tex_y, (int)u1, (int)v0, sheet) << 4;
+-    t10 = get_texel(tex_x, tex_y, (int)u0, (int)v1, sheet) << 4;
+-    t11 = get_texel(tex_x, tex_y, (int)u1, (int)v1, sheet) << 4;
++#ifdef MANX_DECODED_TEXTURES
++    const uint8_t *decoded = sh->decoded[miplevel < 0 ? 1 : (miplevel & 1)];
++    const uint32_t absolute_u0 = tex_x + u0, absolute_u1 = tex_x + u1;
++    const uint32_t absolute_v0 = tex_y + v0, absolute_v1 = tex_y + v1;
++    if (decoded && ((absolute_u0 | absolute_u1) < 2048u) &&
++        ((absolute_v0 | absolute_v1) < 4096u)) {
++        const uint32_t page0 = (absolute_u0 >= 1024u) * 1024u;
++        const uint32_t page1 = (absolute_u1 >= 1024u) * 1024u;
++        const uint32_t col0 = ((absolute_u0 - page0) & ~1u) | (u0 & 1u);
++        const uint32_t col1 = ((absolute_u1 - page1) & ~1u) | (u1 & 1u);
++        const uint32_t row0 = (absolute_v0 & ~1u) | (v0 & 1u);
++        const uint32_t row1 = (absolute_v1 & ~1u) | (v1 & 1u);
++        t00 = decoded[((row0 ^ page0) << 10) + col0];
++        t01 = decoded[((row0 ^ page1) << 10) + col1];
++        t10 = decoded[((row1 ^ page0) << 10) + col0];
++        t11 = decoded[((row1 ^ page1) << 10) + col1];
++    } else
++#endif
++    {
++        t00 = get_texel(tex_x, tex_y, (int)u0, (int)v0, sheet) << 4;
++        t01 = get_texel(tex_x, tex_y, (int)u1, (int)v0, sheet) << 4;
++        t10 = get_texel(tex_x, tex_y, (int)u0, (int)v1, sheet) << 4;
++        t11 = get_texel(tex_x, tex_y, (int)u1, (int)v1, sheet) << 4;
++    }
+ 
+     if (sh->translucent) {
+         if (t00 != 0xF0) t00 |= 0x00800000u;
+@@ -1647,6 +1670,10 @@
+     /* Mip levels alternate between the two texture sheets. */
+     sh->sheet[0] = video_get_texture_ram((poly->texheader[2] & 0x1000) ? 1 : 0);
+     sh->sheet[1] = video_get_texture_ram((poly->texheader[2] & 0x1000) ? 0 : 1);
++#ifdef MANX_DECODED_TEXTURES
++    sh->decoded[0] = video_get_native_texture((poly->texheader[2] & 0x1000) ? 1 : 0);
++    sh->decoded[1] = video_get_native_texture((poly->texheader[2] & 0x1000) ? 0 : 1);
++#endif
+ 
+     sh->texwidth  = 32u << ((poly->texheader[0] >> 0) & 0x7);
+     sh->texheight = 32u << ((poly->texheader[0] >> 3) & 0x7);
+@@ -1747,6 +1774,9 @@
+     const bool recalc_parity = s_native_parsed &&
+         (!s_native_rendered || s_render_width != s_parse_width || s_render_height != s_parse_height);
+     s_native_rendered = s_native_parsed;
++#ifdef MANX_DECODED_TEXTURES
++    video_prepare_native_textures(s_native_rendered);
++#endif
+     s_render_width = s_parse_width;
+     s_render_height = s_parse_height;
+     s_render_scale = (float)s_render_height / FB_HEIGHT;
