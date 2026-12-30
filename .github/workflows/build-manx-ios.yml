@@ -17,7 +17,7 @@ concurrency:
 jobs:
   build:
     if: github.repository == 'ajellia81-cmd/manx-tt-ios-public-build' && github.event.repository.private == false && github.ref == 'refs/heads/feature/manx-motion-v016'
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 30
     defaults:
       run:
