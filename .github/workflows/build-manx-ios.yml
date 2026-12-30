@@ -372,7 +372,10 @@ jobs:
           set -eu
           cd "$RUNNER_TEMP/manx-private"
           bash config/ci_step.sh Stage-inputs python3 config/stage_inputs.py input.zip roms
-          bash config/ci_step.sh Twin-sound-input python3 source/ports/manx_ios/audio/prepare_twin_audio.py --verify-prepared roms
+          rc=0
+          python3 source/ports/manx_ios/audio/prepare_twin_audio.py --verify-prepared roms >/dev/null 2>&1 || rc=$?
+          printf 'Twin-sound-input exit=%d\n' "$rc"
+          exit "$rc"
       - name: i960
         run: |
           set -eu
