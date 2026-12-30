@@ -172,11 +172,49 @@ jobs:
           git -C source apply --check ../motion.patch >motion-private.log 2>&1 || fail baseline
           git -C source apply ../motion.patch >motion-private.log 2>&1 || fail apply
           rm -f motion.patch motion-blob.json motion-private.log
+      - name: Apply pinned private 0.17 source delta
+        env:
+          GH_TOKEN: ${{ secrets.MANX_INPUT_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/manx-private"
+          repo=ajellia81-cmd/manx-tt-ios-private
+          fail() { printf 'Manx motion staging phase=%s\n' "$1"; exit 1; }
+          test -n "$GH_TOKEN" || fail credential
+          visibility=$(gh api "repos/$repo" --jq .visibility 2>motion-private.log) || fail access
+          test "$visibility" = private || fail visibility
+          blob=aaf42de02cdb19fb105d6ef42fa6d578f0247725
+          gh api "repos/$repo/git/blobs/$blob" >motion-blob.json 2>motion-private.log || fail download
+          python3 - "$blob" >motion-private.log 2>&1 <<'DECODE' || fail identity
+          import base64
+          import hashlib
+          import json
+          from pathlib import Path
+          import sys
+
+          p = Path("motion-blob.json")
+          assert p.stat().st_size < 160000
+          obj = json.loads(p.read_bytes())
+          assert obj["sha"] == sys.argv[1] and obj["encoding"] == "base64"
+          patch = base64.b64decode("".join(obj["content"].splitlines()), validate=True)
+          assert obj["size"] == len(patch) == 16168
+          assert hashlib.sha256(patch).hexdigest() == "1d8ac40cd81e65ade9f52694478387527a2ba06c2d661757e170d6c16ff6c406"
+          Path("motion.patch").write_bytes(patch)
+          DECODE
+          git -C source apply --check ../motion.patch >motion-private.log 2>&1 || fail baseline
+          git -C source apply ../motion.patch >motion-private.log 2>&1 || fail apply
+          rm -f motion.patch motion-blob.json motion-private.log
       - name: 120 Hz motion and native Metal preflight
         run: |
           set -eu
           cd "$RUNNER_TEMP/manx-private/source"
           rc=0
+          cc -std=c17 -Wall -Wextra -Werror tests/headless/test_manx_input_policy.c -lm -o ../test-manx-bank >../manx-bank-check.log 2>&1 \
+            && ../test-manx-bank >>../manx-bank-check.log 2>&1 || rc=$?
+          printf 'Twin-Bank exit=%d\n' "$rc"
+          rm -f ../test-manx-bank ../manx-bank-check.log
+          test "$rc" -eq 0 || exit "$rc"
           MANX_VERIFY_METAL=1 sh -x tests/headless/test_manx_motion.sh >../motion-check.log 2>&1 || rc=$?
           if test "$rc" -ne 0; then
             python3 - ../motion-check.log <<'PHASE'
@@ -290,13 +328,13 @@ jobs:
           with zipfile.ZipFile('output/ManxTT-RevD-Twin-unsigned.ipa') as ipa:
               runpy.run_path('source/ports/manx_ios/native/verify_iphoneos.py')['verify'](ipa.read(app+'ManxTT'))
               metadata=plistlib.loads(ipa.read(app+'Info.plist'))
-              if (metadata.get('CFBundleVersion'),metadata.get('CFBundleShortVersionString'))!=('16','0.16'):
+              if (metadata.get('CFBundleVersion'),metadata.get('CFBundleShortVersionString'))!=('17','0.17'):
                   raise SystemExit('Unexpected Manx packaged bundle version')
               if metadata.get('CADisableMinimumFrameDurationOnPhone') is not True:
                   raise SystemExit('Missing high-refresh bundle setting')
               if any(ipa.getinfo(app+n).file_size<=0 for n in ('default.metallib','ManxTiles.metallib','Daytona-Motion-LICENSE.txt')):
                   raise SystemExit('Missing packaged library or license')
-          print('Manx IPA metadata verified: 0.16 (16); iPhoneOS executable, two Metal libraries and motion license verified.')
+          print('Manx IPA metadata verified: 0.17 (17); iPhoneOS executable, two Metal libraries and motion license verified.')
           BUNDLE
       - name: Deliver and verify the private IPA
         env:
@@ -317,7 +355,7 @@ jobs:
             exit 1
           fi
           ipa=ManxTT-RevD-Twin-unsigned.ipa
-          gh release create "$tag" "output/$ipa" --repo "$repo" --draft --title 'Manx TT Rev D Twin 0.16 unsigned IPA' --notes 'Private personal build' >private.log 2>&1
+          gh release create "$tag" "output/$ipa" --repo "$repo" --draft --title 'Manx TT Rev D Twin 0.17 unsigned IPA' --notes 'Private personal build' >private.log 2>&1
           gh release download "$tag" --repo "$repo" --pattern "$ipa" --output verified.ipa >private.log 2>&1
           cmp -s "output/$ipa" verified.ipa
       - name: Clean up the private files
