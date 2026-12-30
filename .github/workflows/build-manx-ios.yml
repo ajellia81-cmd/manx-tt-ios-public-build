@@ -74,8 +74,17 @@ jobs:
           (cd source && cc -std=c17 -Wall -Wextra -Werror tests/headless/test_manx_input_policy.c -lm -o "$work/test-manx-input-policy")
           "$work/test-manx-input-policy"
           (cd source && python3 tests/headless/test_manx_twin_audio.py)
-          git clone -q --filter=blob:none https://github.com/trzy/Supermodel.git sound
-          git -C sound checkout -q --detach a1e8fba21f6c28829a10e1bf734c315a7f9bc968
+          sound_commit=a1e8fba21f6c28829a10e1bf734c315a7f9bc968
+          git init -q sound
+          git -C sound remote add origin https://github.com/trzy/Supermodel.git
+          for attempt in 1 2 3; do
+            if git -C sound -c http.version=HTTP/1.1 -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=45 \
+                fetch -q --no-tags --depth=1 origin "$sound_commit"; then break; fi
+            test "$attempt" -lt 3
+            sleep "$((attempt * 3))"
+          done
+          test "$(git -C sound rev-parse FETCH_HEAD)" = "$sound_commit"
+          git -C sound checkout -q --detach "$sound_commit"
       - name: Check private delivery access before compiling
         env:
           GH_TOKEN: ${{ secrets.MANX_IPA_WRITE_TOKEN }}
