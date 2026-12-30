@@ -151,7 +151,7 @@ jobs:
           test -n "$GH_TOKEN" || fail credential
           visibility=$(gh api "repos/$repo" --jq .visibility 2>motion-private.log) || fail access
           test "$visibility" = private || fail visibility
-          blob=ff9b1a570646a87ef73ff11e57f100ba7ee16e4c
+          blob=66a7ebc0a51cdac33a81a5ddb3a3967551542422
           gh api "repos/$repo/git/blobs/$blob" >motion-blob.json 2>motion-private.log || fail download
           python3 - "$blob" >motion-private.log 2>&1 <<'DECODE' || fail identity
           import base64
@@ -165,8 +165,8 @@ jobs:
           obj = json.loads(p.read_bytes())
           assert obj["sha"] == sys.argv[1] and obj["encoding"] == "base64"
           patch = base64.b64decode("".join(obj["content"].splitlines()), validate=True)
-          assert obj["size"] == len(patch) == 102925
-          assert hashlib.sha256(patch).hexdigest() == "2d909fd598608f12e805f27e2c491ac0447318b14b0e58167f772299ffffdc43"
+          assert obj["size"] == len(patch) == 103044
+          assert hashlib.sha256(patch).hexdigest() == "20dd1d99d153436c123f0492daafb19d939e5c2df9efc1a0993156afaa8e800f"
           Path("motion.patch").write_bytes(patch)
           DECODE
           git -C source apply --check ../motion.patch >motion-private.log 2>&1 || fail baseline
@@ -177,7 +177,57 @@ jobs:
           set -eu
           cd "$RUNNER_TEMP/manx-private/source"
           rc=0
-          MANX_VERIFY_METAL=1 sh tests/headless/test_manx_motion.sh >../motion-check.log 2>&1 || rc=$?
+          MANX_VERIFY_METAL=1 sh -x tests/headless/test_manx_motion.sh >../motion-check.log 2>&1 || rc=$?
+          if test "$rc" -ne 0; then
+            python3 - ../motion-check.log <<'PHASE'
+          from pathlib import Path
+          import re
+          import sys
+
+          log = Path(sys.argv[1]).read_text(errors="replace")
+          phase = "Setup"
+          targets = {
+              "ManxMotion.cpp": "Matching-CXX",
+              "test_manx_motion.cpp": "Timing-CXX",
+              "geometry.c": "TGP-C",
+              "video.c": "Video-C",
+              "manx_tile_bins.c": "Tile-bins-C",
+              "test_manx_motion_replay.c": "Fixture-C",
+              "NativePlatform.c": "Host-C",
+              "ManxMetalTiles.m": "Metal-provider-ObjC",
+              "manx_tile.metal": "Metal-shader",
+          }
+          for line in log.splitlines():
+              if not line.startswith("+ "):
+                  continue
+              if " -c " in line or "test_manx_motion.cpp" in line:
+                  phase = next((stage for name, stage in targets.items() if name in line), phase)
+              elif " -o " in line:
+                  phase = "Metal-library" if " metallib " in line else "Fixture-link"
+              elif re.search(r"/(policy|replay|metal-replay)$", line):
+                  name = line.rsplit("/", 1)[1]
+                  phase = {"policy": "Timing-run", "replay": "Host-run", "metal-replay": "Metal-GPU-run"}[name]
+          tags = (
+              (r"unable to find utility|missing Metal Toolchain|cannot execute tool", "tool-unavailable"),
+              (r"undefined symbols|undefined reference", "undefined-symbol"),
+              (r"file not found|no such file", "missing-file"),
+              (r"unused (variable|function|parameter|value)", "unused"),
+              (r"missing field .* initializer", "aggregate-initializer"),
+              (r"no member named|undeclared|implicit declaration", "undeclared"),
+              (r"incompatible|cannot initialize|cannot convert", "type-mismatch"),
+              (r"invalid operands|invalid argument", "invalid-argument"),
+              (r"assertion failed", "assertion"),
+          )
+          kind = next((tag for expr, tag in tags if re.search(expr, log, re.I)), "other")
+          print(f"Motion-Metal phase={phase} category={kind}")
+          places = set()
+          for name, loc in re.findall(r"(?:^|/)([A-Za-z0-9_.-]+):([0-9]{1,5}):[0-9]{1,5}: (?:fatal )?error:", log, re.M):
+              if name in targets or name in {"ManxMotionTiming.h", "ManxMotion.h", "arcade_motion.hpp", "motion.hpp", "ManxMotionGeo.hpp", "field_clock.h"}:
+                  places.add((name, int(loc)))
+          for name, loc in sorted(places)[:8]:
+              print(f"Motion-Metal checked-location={name}:{loc}")
+          PHASE
+          fi
           printf 'Motion-Metal exit=%d\n' "$rc"
           rm -f ../motion-check.log
           exit "$rc"
