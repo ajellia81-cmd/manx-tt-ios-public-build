@@ -1,0 +1,26 @@
+name: Manx standard runner retry
+on:
+  workflow_run:
+    workflows: ["Manx TT private iPhoneOS build"]
+    branches: ["feature/manx-motion-v016"]
+    types: [requested]
+permissions: {}
+jobs:
+  watch:
+    if: >-
+      github.repository == 'ajellia81-cmd/manx-tt-ios-public-build' &&
+      github.event.repository.private == false &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.event == 'workflow_dispatch' &&
+      github.event.workflow_run.path == '.github/workflows/build-manx-ios.yml' &&
+      github.event.workflow_run.run_attempt == 1
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+    uses: ajellia81-cmd/runner-retry-policy/.github/workflows/retry.yml@6fdf1452ec1f40661111a933de710eb030dd0d2e
+    with:
+      run_id: "${{ format('{0}', github.event.workflow_run.id) }}"
+      source_sha: "${{ github.event.workflow_run.head_sha }}"
+      job_name: build
+      intel_compatible: false
