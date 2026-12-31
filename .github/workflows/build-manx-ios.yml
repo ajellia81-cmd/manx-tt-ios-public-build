@@ -543,7 +543,7 @@ jobs:
           git -C source apply --check ../motion.patch >motion-private.log 2>&1 || fail baseline
           git -C source apply ../motion.patch >motion-private.log 2>&1 || fail apply
           rm -f motion.patch motion-blob.json motion-private.log
-      - name: Apply pinned private 0.24 camera continuity
+      - name: Apply pinned private 0.24 mesh continuity
         env:
           GH_TOKEN: ${{ secrets.MANX_INPUT_READ_TOKEN }}
         run: |
@@ -555,7 +555,7 @@ jobs:
           test -n "$GH_TOKEN" || fail credential
           visibility=$(gh api "repos/$repo" --jq .visibility 2>motion-private.log) || fail access
           test "$visibility" = private || fail visibility
-          blob=2297b4736b85c4329f22ecbf217053ec8d5d42d0
+          blob=128ecfbf9e0d4a7aac07b3f00d4701784132f268
           gh api "repos/$repo/git/blobs/$blob" >motion-blob.json 2>motion-private.log || fail download
           python3 - "$blob" >motion-private.log 2>&1 <<'DECODE' || fail identity
           import base64
@@ -569,8 +569,8 @@ jobs:
           obj = json.loads(p.read_bytes())
           assert obj["sha"] == sys.argv[1] and obj["encoding"] == "base64"
           patch = base64.b64decode("".join(obj["content"].splitlines()), validate=True)
-          assert obj["size"] == len(patch) == 10559
-          assert hashlib.sha256(patch).hexdigest() == "5dc438151bea450f7f1bdd1316dda4a01d1df7beb3051690bafd7b92d2004e54"
+          assert obj["size"] == len(patch) == 17600
+          assert hashlib.sha256(patch).hexdigest() == "2070d9e3c08735a6a92d2c467cfb01517bfbdeb5b39d584ff2688b25ea7a82bd"
           Path("motion.patch").write_bytes(patch)
           DECODE
           mkdir baseline-motion
