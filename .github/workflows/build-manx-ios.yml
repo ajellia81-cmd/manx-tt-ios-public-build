@@ -429,6 +429,39 @@ jobs:
           git -C source apply --check ../motion.patch >motion-private.log 2>&1 || fail baseline
           git -C source apply ../motion.patch >motion-private.log 2>&1 || fail apply
           rm -f motion.patch motion-blob.json motion-private.log
+      - name: Apply pinned private sustained contact probe
+        env:
+          GH_TOKEN: ${{ secrets.MANX_INPUT_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/manx-private"
+          repo=ajellia81-cmd/manx-tt-ios-private
+          fail() { printf 'Manx motion staging phase=%s\n' "$1"; exit 1; }
+          test -n "$GH_TOKEN" || fail credential
+          visibility=$(gh api "repos/$repo" --jq .visibility 2>motion-private.log) || fail access
+          test "$visibility" = private || fail visibility
+          blob=243398fd905264de256a4ad06956428d9961679e
+          gh api "repos/$repo/git/blobs/$blob" >motion-blob.json 2>motion-private.log || fail download
+          python3 - "$blob" >motion-private.log 2>&1 <<'DECODE' || fail identity
+          import base64
+          import hashlib
+          import json
+          from pathlib import Path
+          import sys
+
+          p = Path("motion-blob.json")
+          assert p.stat().st_size < 160000
+          obj = json.loads(p.read_bytes())
+          assert obj["sha"] == sys.argv[1] and obj["encoding"] == "base64"
+          patch = base64.b64decode("".join(obj["content"].splitlines()), validate=True)
+          assert obj["size"] == len(patch) == 4432
+          assert hashlib.sha256(patch).hexdigest() == "f5cf203add6f9a723d4fd9c6e140d021ada57c3ab5a304f9a2a14938c45f5bda"
+          Path("motion.patch").write_bytes(patch)
+          DECODE
+          git -C source apply --check ../motion.patch >motion-private.log 2>&1 || fail baseline
+          git -C source apply ../motion.patch >motion-private.log 2>&1 || fail apply
+          rm -f motion.patch motion-blob.json motion-private.log
       - name: 120 Hz motion and native Metal preflight
         run: |
           set -eu
