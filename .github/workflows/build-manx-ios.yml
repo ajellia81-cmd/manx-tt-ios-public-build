@@ -705,6 +705,39 @@ jobs:
           assert hashlib.sha256(patch).hexdigest() == "4229c6b78131e7b3842ab0f809e4e99ccc32ec78367398c68e1421be64f71dab"
           Path("motion.patch").write_bytes(patch)
           DECODE
+          git -C source apply --check ../motion.patch >motion-private.log 2>&1 || fail baseline
+          git -C source apply ../motion.patch >motion-private.log 2>&1 || fail apply
+          rm -f motion.patch motion-blob.json motion-private.log
+      - name: Apply pinned private 0.29 ordered presentation
+        env:
+          GH_TOKEN: ${{ secrets.MANX_INPUT_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/manx-private"
+          repo=ajellia81-cmd/manx-tt-ios-private
+          fail() { printf 'Manx motion staging phase=%s\n' "$1"; exit 1; }
+          test -n "$GH_TOKEN" || fail credential
+          visibility=$(gh api "repos/$repo" --jq .visibility 2>motion-private.log) || fail access
+          test "$visibility" = private || fail visibility
+          blob=35321d122a211ddf85bb5d9a439dc1451700e798
+          gh api "repos/$repo/git/blobs/$blob" >motion-blob.json 2>motion-private.log || fail download
+          python3 - "$blob" >motion-private.log 2>&1 <<'DECODE' || fail identity
+          import base64
+          import hashlib
+          import json
+          from pathlib import Path
+          import sys
+
+          p = Path("motion-blob.json")
+          assert p.stat().st_size < 160000
+          obj = json.loads(p.read_bytes())
+          assert obj["sha"] == sys.argv[1] and obj["encoding"] == "base64"
+          patch = base64.b64decode("".join(obj["content"].splitlines()), validate=True)
+          assert obj["size"] == len(patch) == 23076
+          assert hashlib.sha256(patch).hexdigest() == "31e4deb4fd7937077522e7958a431f7d39fd3b6104f8b998dbac4058bbccd97d"
+          Path("motion.patch").write_bytes(patch)
+          DECODE
           mkdir baseline-motion
           for file in ManxMotion.cpp arcade_motion.hpp; do
             cp "source/ports/manx_ios/native/$file" "baseline-motion/$file"
@@ -884,13 +917,13 @@ jobs:
           with zipfile.ZipFile('output/ManxTT-RevD-Twin-unsigned.ipa') as ipa:
               runpy.run_path('source/ports/manx_ios/native/verify_iphoneos.py')['verify'](ipa.read(app+'ManxTT'))
               metadata=plistlib.loads(ipa.read(app+'Info.plist'))
-              if (metadata.get('CFBundleVersion'),metadata.get('CFBundleShortVersionString'))!=('28','0.28'):
+              if (metadata.get('CFBundleVersion'),metadata.get('CFBundleShortVersionString'))!=('29','0.29'):
                   raise SystemExit('Unexpected Manx packaged bundle version')
               if metadata.get('CADisableMinimumFrameDurationOnPhone') is not True:
                   raise SystemExit('Missing high-refresh bundle setting')
               if any(ipa.getinfo(app+n).file_size<=0 for n in ('default.metallib','ManxTiles.metallib','Daytona-Motion-LICENSE.txt')):
                   raise SystemExit('Missing packaged library or license')
-          print('Manx IPA metadata verified: 0.28 (28); iPhoneOS executable, two Metal libraries and motion license verified.')
+          print('Manx IPA metadata verified: 0.29 (29); iPhoneOS executable, two Metal libraries and motion license verified.')
           BUNDLE
       - name: Deliver and verify the private IPA
         env:
@@ -911,7 +944,7 @@ jobs:
             exit 1
           fi
           ipa=ManxTT-RevD-Twin-unsigned.ipa
-          gh release create "$tag" "output/$ipa" --repo "$repo" --draft --title 'Manx TT Rev D Twin 0.28 unsigned IPA' --notes 'Private personal build' >private.log 2>&1
+          gh release create "$tag" "output/$ipa" --repo "$repo" --draft --title 'Manx TT Rev D Twin 0.29 unsigned IPA' --notes 'Private personal build' >private.log 2>&1
           gh release download "$tag" --repo "$repo" --pattern "$ipa" --output verified.ipa >private.log 2>&1
           cmp -s "output/$ipa" verified.ipa
       - name: Clean up the private files
