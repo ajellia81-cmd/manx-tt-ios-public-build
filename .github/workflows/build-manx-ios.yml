@@ -786,7 +786,7 @@ jobs:
           test -n "$GH_TOKEN" || fail credential
           visibility=$(gh api "repos/$repo" --jq .visibility 2>motion-private.log) || fail access
           test "$visibility" = private || fail visibility
-          blob=f57eb2764918e72ca03697994e10b52abd2edb15
+          blob=70b3aa4dfead4eed0d30b0d0216f2c9df793c638
           gh api "repos/$repo/git/blobs/$blob" >motion-blob.json 2>motion-private.log || fail download
           python3 - "$blob" >motion-private.log 2>&1 <<'DECODE' || fail identity
           import base64
@@ -800,8 +800,8 @@ jobs:
           obj = json.loads(p.read_bytes())
           assert obj["sha"] == sys.argv[1] and obj["encoding"] == "base64"
           patch = base64.b64decode("".join(obj["content"].splitlines()), validate=True)
-          assert obj["size"] == len(patch) == 28311
-          assert hashlib.sha256(patch).hexdigest() == "02b39b1b6e602f5d10520e134bbd55395476db4f2fa9a94c204c152daf6d1363"
+          assert obj["size"] == len(patch) == 28329
+          assert hashlib.sha256(patch).hexdigest() == "870eb357c4600266d744bc1b186384139b33d69992dc9aa4fd0caeb26acc613e"
           Path("motion.patch").write_bytes(patch)
           DECODE
           mkdir baseline-motion
