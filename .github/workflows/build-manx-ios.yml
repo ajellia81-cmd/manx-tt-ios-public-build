@@ -672,6 +672,39 @@ jobs:
           assert hashlib.sha256(patch).hexdigest() == "0127d98ec0d650f9b65f10ded40e6c4f544bba2dde68f9650c8648ba15309d0c"
           Path("motion.patch").write_bytes(patch)
           DECODE
+          git -C source apply --check ../motion.patch >motion-private.log 2>&1 || fail baseline
+          git -C source apply ../motion.patch >motion-private.log 2>&1 || fail apply
+          rm -f motion.patch motion-blob.json motion-private.log
+      - name: Apply pinned private 0.28 exact native surface reuse
+        env:
+          GH_TOKEN: ${{ secrets.MANX_INPUT_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/manx-private"
+          repo=ajellia81-cmd/manx-tt-ios-private
+          fail() { printf 'Manx motion staging phase=%s\n' "$1"; exit 1; }
+          test -n "$GH_TOKEN" || fail credential
+          visibility=$(gh api "repos/$repo" --jq .visibility 2>motion-private.log) || fail access
+          test "$visibility" = private || fail visibility
+          blob=d4150812db68feed94a6b5df9be0e3963208b7a9
+          gh api "repos/$repo/git/blobs/$blob" >motion-blob.json 2>motion-private.log || fail download
+          python3 - "$blob" >motion-private.log 2>&1 <<'DECODE' || fail identity
+          import base64
+          import hashlib
+          import json
+          from pathlib import Path
+          import sys
+
+          p = Path("motion-blob.json")
+          assert p.stat().st_size < 160000
+          obj = json.loads(p.read_bytes())
+          assert obj["sha"] == sys.argv[1] and obj["encoding"] == "base64"
+          patch = base64.b64decode("".join(obj["content"].splitlines()), validate=True)
+          assert obj["size"] == len(patch) == 17417
+          assert hashlib.sha256(patch).hexdigest() == "4229c6b78131e7b3842ab0f809e4e99ccc32ec78367398c68e1421be64f71dab"
+          Path("motion.patch").write_bytes(patch)
+          DECODE
           mkdir baseline-motion
           for file in ManxMotion.cpp arcade_motion.hpp; do
             cp "source/ports/manx_ios/native/$file" "baseline-motion/$file"
@@ -781,7 +814,7 @@ jobs:
           set -eu
           cd "$RUNNER_TEMP/manx-private/source"
           bash ../config/ci_step.sh i960 python3 tools/i960_lifter.py ../roms/program.bin ../recomp game --hints ports/manx_ios/revd_i960_entries.txt
-      - name: Verify unchanged pairing on live Twin race fields
+      - name: Verify pairing and count exact native surface reuse on live Twin race fields
         run: |
           set -eu
           umask 077
@@ -798,7 +831,7 @@ jobs:
             -Dmanx_motion_pair_pose=manx_baseline_pair_pose \
             -c "$stages/ManxMotion.cpp" -o "$stages/baseline.o" >>../compare-private.log 2>&1 || fail baseline
           ports/manx_ios/audio/build_local_scsp.sh ../sound ../probe-scsp >>../compare-private.log 2>&1 || fail scsp
-          MANX_MOTION_OBJECTS="$stages" MANX_SCSP_ARCHIVE="$PWD/../probe-scsp/libmanx-scsp.a" \
+          MANX_NATIVE_REUSE_PROBE=1 MANX_MOTION_OBJECTS="$stages" MANX_SCSP_ARCHIVE="$PWD/../probe-scsp/libmanx-scsp.a" \
             tests/headless/link_manx.sh "$PWD/../recomp" "$PWD/../motion-compare" \
             >>../compare-private.log 2>&1 || fail link
           MANX_EEPROM_SEED="$PWD/../roms/twin.eeprom" MANX_COURSE_SYNC=1 MODEL2_MAX_FRAMES=5150 \
@@ -817,6 +850,11 @@ jobs:
           print(f"Motion comparison total={fields} before={old} after={new} gained={gained} lost={lost}")
           if fields < 500 or new != old or gained or lost:
               raise SystemExit("Motion comparison failed")
+          reuse = re.findall(r"^Native reuse comparison hits=([0-9]+) submitted=([0-9]+)$",
+                             Path(sys.argv[1]).read_text(), re.M)
+          if len(reuse) != 1 or int(reuse[0][1]) < 500:
+              raise SystemExit("Native surface comparison missing or invalid")
+          print(f"Native reuse comparison hits={reuse[0][0]} submitted={reuse[0][1]}")
           MOTION_CHECK
       - name: SCSP
         run: |
@@ -846,13 +884,13 @@ jobs:
           with zipfile.ZipFile('output/ManxTT-RevD-Twin-unsigned.ipa') as ipa:
               runpy.run_path('source/ports/manx_ios/native/verify_iphoneos.py')['verify'](ipa.read(app+'ManxTT'))
               metadata=plistlib.loads(ipa.read(app+'Info.plist'))
-              if (metadata.get('CFBundleVersion'),metadata.get('CFBundleShortVersionString'))!=('27','0.27'):
+              if (metadata.get('CFBundleVersion'),metadata.get('CFBundleShortVersionString'))!=('28','0.28'):
                   raise SystemExit('Unexpected Manx packaged bundle version')
               if metadata.get('CADisableMinimumFrameDurationOnPhone') is not True:
                   raise SystemExit('Missing high-refresh bundle setting')
               if any(ipa.getinfo(app+n).file_size<=0 for n in ('default.metallib','ManxTiles.metallib','Daytona-Motion-LICENSE.txt')):
                   raise SystemExit('Missing packaged library or license')
-          print('Manx IPA metadata verified: 0.27 (27); iPhoneOS executable, two Metal libraries and motion license verified.')
+          print('Manx IPA metadata verified: 0.28 (28); iPhoneOS executable, two Metal libraries and motion license verified.')
           BUNDLE
       - name: Deliver and verify the private IPA
         env:
@@ -873,7 +911,7 @@ jobs:
             exit 1
           fi
           ipa=ManxTT-RevD-Twin-unsigned.ipa
-          gh release create "$tag" "output/$ipa" --repo "$repo" --draft --title 'Manx TT Rev D Twin 0.27 unsigned IPA' --notes 'Private personal build' >private.log 2>&1
+          gh release create "$tag" "output/$ipa" --repo "$repo" --draft --title 'Manx TT Rev D Twin 0.28 unsigned IPA' --notes 'Private personal build' >private.log 2>&1
           gh release download "$tag" --repo "$repo" --pattern "$ipa" --output verified.ipa >private.log 2>&1
           cmp -s "output/$ipa" verified.ipa
       - name: Clean up the private files
